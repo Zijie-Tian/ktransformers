@@ -79,10 +79,13 @@ elseif(USE_CONDA_TOOLCHAIN)
     set(CMAKE_C_COMPILER   ${CONDA_CC}  CACHE FILEPATH "C compiler" FORCE)
     set(CMAKE_CXX_COMPILER ${CONDA_CXX} CACHE FILEPATH "C++ compiler" FORCE)
 else()
-    # Prefer system compilers explicitly to avoid accidentally picking conda wrappers from PATH
-    if(EXISTS "/usr/bin/gcc" AND EXISTS "/usr/bin/g++")
-        set(CMAKE_C_COMPILER   "/usr/bin/gcc" CACHE FILEPATH "C compiler" FORCE)
-        set(CMAKE_CXX_COMPILER "/usr/bin/g++" CACHE FILEPATH "C++ compiler" FORCE)
+    # Prefer system compilers explicitly to avoid accidentally picking conda wrappers from PATH,
+    # unless the caller explicitly specified CMAKE_C_COMPILER / CMAKE_CXX_COMPILER.
+    if(NOT CMAKE_C_COMPILER AND NOT CMAKE_CXX_COMPILER)
+        if(EXISTS "/usr/bin/gcc" AND EXISTS "/usr/bin/g++")
+            set(CMAKE_C_COMPILER   "/usr/bin/gcc" CACHE FILEPATH "C compiler" FORCE)
+            set(CMAKE_CXX_COMPILER "/usr/bin/g++" CACHE FILEPATH "C++ compiler" FORCE)
+        endif()
     endif()
 endif()
 
@@ -697,6 +700,7 @@ aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/cpu_backend SOURCE_DIR2)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/llamafile SOURCE_DIR3)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/llamafile SOURCE_DIR4)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/kvcache SOURCE_DIR5)
+aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/lut_kv SOURCE_LUT_KV)
 # message(STATUS "SOURCE_DIR3: ${SOURCE_DIR3}")
 
 # arm64
@@ -726,10 +730,12 @@ message(STATUS "SOURCE_DIR7: ${SOURCE_DIR7}")
 
 
 
-set(ALL_SOURCES ${SOURCE_DIR1} ${SOURCE_DIR2} ${SOURCE_DIR3} ${SOURCE_DIR4} ${SOURCE_DIR5} ${SOURCE_DIR6} ${SOURCE_DIR7})
+set(ALL_SOURCES ${SOURCE_DIR1} ${SOURCE_DIR2} ${SOURCE_DIR3} ${SOURCE_DIR4} ${SOURCE_DIR5} ${SOURCE_LUT_KV} ${SOURCE_DIR6} ${SOURCE_DIR7})
 
 # Gradient clipping must propagate NaN/Inf even though the other KT kernels use fast-math.
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/bf16_sumsq.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
+# LUT-KV attention relies on exact IEEE -INFINITY / NaN handling for BLASST thresholds and MXFP4 guards.
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/operators/lut_kv/lut_kv_attention.c PROPERTIES COMPILE_OPTIONS "-O3;-std=c11;-fno-fast-math")
 
 file(GLOB_RECURSE FMT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"

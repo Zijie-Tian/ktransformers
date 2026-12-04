@@ -93,6 +93,7 @@ static const bool _is_plain_ = false;
 #include "operators/llamafile/mla.hpp"
 #include "operators/llamafile/mlp.h"
 #include "operators/llamafile/moe.hpp"
+#include "operators/lut_kv/lut_kv_manager.hpp"
 #include "pybind11/pybind11.h"
 
 namespace py = pybind11;
@@ -557,6 +558,109 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
         py::call_guard<py::gil_scoped_release>());
   }
 }
+
+class LUTKVBindings {
+ public:
+  class AppendKVBindings {
+   public:
+    struct Args {
+      CPUInfer* cpuinfer;
+      TP_LUT_KV* op;
+      int layer_idx;
+      intptr_t k_ptr;
+      intptr_t v_ptr;
+      int q_len;
+      intptr_t page_table_ptr;
+      int kv_len_before;
+      LUTKVDtype dtype;
+    };
+    static void inner(void* args) {
+      Args* args_ = static_cast<Args*>(args);
+      args_->cpuinfer->enqueue(&TP_LUT_KV::append_kv_binding, args_->op, args_->layer_idx, args_->k_ptr, args_->v_ptr,
+                               args_->q_len, args_->page_table_ptr, args_->kv_len_before, args_->dtype);
+      delete args_;
+    }
+    static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_LUT_KV> op, int layer_idx,
+                                                            intptr_t k_ptr, intptr_t v_ptr, int q_len,
+                                                            intptr_t page_table_ptr, int kv_len_before,
+                                                            LUTKVDtype dtype = LUTKVDtype::FP32) {
+      Args* args = new Args{nullptr, op.get(), layer_idx, k_ptr, v_ptr, q_len, page_table_ptr, kv_len_before, dtype};
+      return std::make_pair(reinterpret_cast<intptr_t>(&inner), reinterpret_cast<intptr_t>(args));
+    }
+  };
+
+  class ForwardBindings {
+   public:
+    struct Args {
+      CPUInfer* cpuinfer;
+      TP_LUT_KV* op;
+      int layer_idx;
+      intptr_t q_ptr;
+      intptr_t out_ptr;
+      intptr_t attn_lse_ptr;
+      int q_len;
+      intptr_t page_table_ptr;
+      int kv_len;
+      float scale;
+      float blasst_a;
+      LUTKVDtype dtype;
+    };
+    static void inner(void* args) {
+      Args* args_ = static_cast<Args*>(args);
+      args_->cpuinfer->enqueue(&TP_LUT_KV::forward_binding, args_->op, args_->layer_idx, args_->q_ptr, args_->out_ptr,
+                               args_->attn_lse_ptr, args_->q_len, args_->page_table_ptr, args_->kv_len, args_->scale,
+                               args_->blasst_a, args_->dtype);
+      delete args_;
+    }
+    static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_LUT_KV> op, int layer_idx,
+                                                            intptr_t q_ptr, intptr_t out_ptr, intptr_t attn_lse_ptr,
+                                                            int q_len, intptr_t page_table_ptr, int kv_len,
+                                                            float scale = 0.0f, float blasst_a = -1.0f,
+                                                            LUTKVDtype dtype = LUTKVDtype::FP32) {
+      Args* args = new Args{nullptr, op.get(), layer_idx, q_ptr, out_ptr, attn_lse_ptr, q_len,
+                            page_table_ptr, kv_len, scale, blasst_a, dtype};
+      return std::make_pair(reinterpret_cast<intptr_t>(&inner), reinterpret_cast<intptr_t>(args));
+    }
+  };
+
+  class AppendAndForwardBindings {
+   public:
+    struct Args {
+      CPUInfer* cpuinfer;
+      TP_LUT_KV* op;
+      int layer_idx;
+      intptr_t q_ptr;
+      intptr_t k_ptr;
+      intptr_t v_ptr;
+      intptr_t out_ptr;
+      intptr_t attn_lse_ptr;
+      int q_len;
+      intptr_t page_table_ptr;
+      int kv_len_before;
+      float scale;
+      float blasst_a;
+      LUTKVDtype dtype;
+    };
+    static void inner(void* args) {
+      Args* args_ = static_cast<Args*>(args);
+      args_->cpuinfer->enqueue(&TP_LUT_KV::append_and_forward_binding, args_->op, args_->layer_idx, args_->q_ptr,
+                               args_->k_ptr, args_->v_ptr, args_->out_ptr, args_->attn_lse_ptr, args_->q_len,
+                               args_->page_table_ptr, args_->kv_len_before, args_->scale, args_->blasst_a,
+                               args_->dtype);
+      delete args_;
+    }
+    static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_LUT_KV> op, int layer_idx,
+                                                            intptr_t q_ptr, intptr_t k_ptr, intptr_t v_ptr,
+                                                            intptr_t out_ptr, intptr_t attn_lse_ptr, int q_len,
+                                                            intptr_t page_table_ptr, int kv_len_before,
+                                                            float scale = 0.0f, float blasst_a = -1.0f,
+                                                            LUTKVDtype dtype = LUTKVDtype::FP32) {
+      Args* args = new Args{nullptr, op.get(), layer_idx, q_ptr, k_ptr, v_ptr, out_ptr, attn_lse_ptr, q_len,
+                            page_table_ptr, kv_len_before, scale, blasst_a, dtype};
+      return std::make_pair(reinterpret_cast<intptr_t>(&inner), reinterpret_cast<intptr_t>(args));
+    }
+  };
+};
 
 PYBIND11_MODULE(kt_kernel_ext, m) {
   m.def("_bf16_sumsq_ptr", &bf16_sumsq_ptr, py::arg("data_ptr"), py::arg("numel"),
@@ -1182,6 +1286,68 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def("get_cache_total_len", &KVCache::get_cache_total_len)
       .def("update_cache_total_len",
            [](KVCache& kvcache, int cache_total_len) { kvcache.update_cache_total_len(cache_total_len); });
+
+  auto lut_kv_module = m.def_submodule("lut_kv");
+  py::enum_<LUTKVDtype>(lut_kv_module, "LUTKVDtype")
+      .value("FP32", LUTKVDtype::FP32)
+      .value("FP16", LUTKVDtype::FP16)
+      .value("BF16", LUTKVDtype::BF16)
+      .export_values();
+
+  py::class_<LUTKVConfig>(lut_kv_module, "LUTKVConfig")
+      .def(py::init<>())
+      .def(py::init<int, int, int, int, int, float, int, WorkerPool*>(), py::arg("layer_num"), py::arg("q_head_num"),
+           py::arg("kv_head_num"), py::arg("max_pages"),
+           py::arg("sink_tokens") = static_cast<int>(LUT_KV_DEFAULT_SINK),
+           py::arg("blasst_a") = static_cast<float>(LUT_KV_BLASST_DISABLED), py::arg("enable_split_kv") = 1,
+           py::arg("pool") = static_cast<WorkerPool*>(nullptr))
+      .def_readwrite("layer_num", &LUTKVConfig::layer_num)
+      .def_readwrite("q_head_num", &LUTKVConfig::q_head_num)
+      .def_readwrite("kv_head_num", &LUTKVConfig::kv_head_num)
+      .def_readwrite("head_dim", &LUTKVConfig::head_dim)
+      .def_readwrite("page_size", &LUTKVConfig::page_size)
+      .def_readwrite("max_pages", &LUTKVConfig::max_pages)
+      .def_readwrite("sink_tokens", &LUTKVConfig::sink_tokens)
+      .def_readwrite("blasst_a", &LUTKVConfig::blasst_a)
+      .def_readwrite("enable_split_kv", &LUTKVConfig::enable_split_kv)
+      .def_readwrite("pool", &LUTKVConfig::pool);
+
+  py::class_<TP_LUT_KV, std::shared_ptr<TP_LUT_KV>>(lut_kv_module, "TP_LUT_KV")
+      .def(py::init([](LUTKVConfig config) { return std::make_shared<TP_LUT_KV>(config); }), py::arg("config"))
+      .def("has_avx512", &TP_LUT_KV::has_avx512)
+      .def("tp_count", &TP_LUT_KV::get_tp_count)
+      .def("allocated_bytes", &TP_LUT_KV::allocated_bytes)
+      .def("active_kv_bytes", &TP_LUT_KV::active_kv_bytes, py::arg("kv_len"))
+      .def("kv_bpw", &TP_LUT_KV::kv_bpw, py::arg("kv_len"))
+      .def("set_calib", &TP_LUT_KV::set_calib_binding, py::arg("layer_idx"), py::arg("kv_head_idx"),
+           py::arg("mu_k_ptr"), py::arg("perm_ptr"))
+      .def("calibrate_layer", &TP_LUT_KV::calibrate_layer_binding, py::arg("layer_idx"), py::arg("k_calib_ptr"),
+           py::arg("n_tokens"), py::arg("dtype") = LUTKVDtype::FP32, py::call_guard<py::gil_scoped_release>())
+      .def("reset_layer", &TP_LUT_KV::reset_layer, py::arg("layer_idx"))
+      .def("reset_all", &TP_LUT_KV::reset_all)
+      .def("get_layer_kv_len", &TP_LUT_KV::get_layer_kv_len, py::arg("layer_idx"))
+      .def("crop_layer", &TP_LUT_KV::crop_layer, py::arg("layer_idx"), py::arg("new_kv_len"))
+      .def("append_kv", &TP_LUT_KV::append_kv_binding, py::arg("layer_idx"), py::arg("k_ptr"), py::arg("v_ptr"),
+           py::arg("q_len"), py::arg("page_table_ptr"), py::arg("kv_len_before"), py::arg("dtype") = LUTKVDtype::FP32,
+           py::call_guard<py::gil_scoped_release>())
+      .def("forward", &TP_LUT_KV::forward_binding, py::arg("layer_idx"), py::arg("q_ptr"), py::arg("out_ptr"),
+           py::arg("attn_lse_ptr"), py::arg("q_len"), py::arg("page_table_ptr"), py::arg("kv_len"),
+           py::arg("scale") = 0.0f, py::arg("blasst_a") = -1.0f, py::arg("dtype") = LUTKVDtype::FP32,
+           py::call_guard<py::gil_scoped_release>())
+      .def("append_and_forward", &TP_LUT_KV::append_and_forward_binding, py::arg("layer_idx"), py::arg("q_ptr"),
+           py::arg("k_ptr"), py::arg("v_ptr"), py::arg("out_ptr"), py::arg("attn_lse_ptr"), py::arg("q_len"),
+           py::arg("page_table_ptr"), py::arg("kv_len_before"), py::arg("scale") = 0.0f, py::arg("blasst_a") = -1.0f,
+           py::arg("dtype") = LUTKVDtype::FP32, py::call_guard<py::gil_scoped_release>())
+      .def("append_kv_task", &LUTKVBindings::AppendKVBindings::cpuinfer_interface, py::arg("layer_idx"),
+           py::arg("k_ptr"), py::arg("v_ptr"), py::arg("q_len"), py::arg("page_table_ptr"), py::arg("kv_len_before"),
+           py::arg("dtype") = LUTKVDtype::FP32)
+      .def("forward_task", &LUTKVBindings::ForwardBindings::cpuinfer_interface, py::arg("layer_idx"), py::arg("q_ptr"),
+           py::arg("out_ptr"), py::arg("attn_lse_ptr"), py::arg("q_len"), py::arg("page_table_ptr"), py::arg("kv_len"),
+           py::arg("scale") = 0.0f, py::arg("blasst_a") = -1.0f, py::arg("dtype") = LUTKVDtype::FP32)
+      .def("append_and_forward_task", &LUTKVBindings::AppendAndForwardBindings::cpuinfer_interface,
+           py::arg("layer_idx"), py::arg("q_ptr"), py::arg("k_ptr"), py::arg("v_ptr"), py::arg("out_ptr"),
+           py::arg("attn_lse_ptr"), py::arg("q_len"), py::arg("page_table_ptr"), py::arg("kv_len_before"),
+           py::arg("scale") = 0.0f, py::arg("blasst_a") = -1.0f, py::arg("dtype") = LUTKVDtype::FP32);
 
   auto utils = m.def_submodule("utils");
 

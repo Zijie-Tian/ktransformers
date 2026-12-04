@@ -60,6 +60,12 @@ kt_kernel_ext = _kt_kernel_ext
 # Import main API
 from .experts import KTMoEWrapper
 from .experts_base import generate_gpu_experts_masks
+from .lut_kv import (
+    KTLutKVCache,
+    KTLutKVPageManager,
+    enable_kt_lut_kv_attention,
+    register_kt_lut_kv_attention,
+)
 
 def __getattr__(name):
     if name == "AMXSFTMoEWrapper":
@@ -104,6 +110,10 @@ except ImportError:
 __all__ = [
     "KTMoEWrapper",
     "AMXSFTMoEWrapper",
+    "KTLutKVCache",
+    "KTLutKVPageManager",
+    "enable_kt_lut_kv_attention",
+    "register_kt_lut_kv_attention",
     "generate_gpu_experts_masks",
     "kt_kernel_ext",
     "__cpu_variant__",
