@@ -186,32 +186,19 @@ NEON_INLINE void neon_update_max(lut_kv_partial_t *part, float peak) {
     part->row_max = peak;
 }
 
-LUT_KV_TARGET_NEON
-static void neon_attend_page(const neon_page_source_t *src, int p, const prepared_q_t *pq,
-                             const neon_exp_table_t *lut, float tau, lut_kv_partial_t *part,
-                             lut_kv_profile_t *prof) {
-    int phys = src->table ? src->table[p] : p;
-    int count = 64;
-    if (src->tokens && src->tokens - 64*p < count) count = src->tokens - 64*p;
-    float scores[64];
-    const float *raw;
-    int raw_count;
-    if (p < src->packed_pages) {
-        neon_score_page(pq, src->k + phys, scores);
-        raw = src->k_sink;
-        raw_count = (p == 0 && raw) ? src->sink_len : 0;
-    } else {
-        raw = src->k_tail + (size_t)(p - src->packed_pages)*64*LUT_KV_D_HEAD;
-        raw_count = count;
-    }
-    for (int t = 0; t < raw_count; ++t) {
+NEON_INLINE void neon_score_raw_rows(const float *q, const float *raw, int count, float scores[64]) {
+    for (int t = 0; t < count; ++t) {
         /* Keep the scalar score summation order near pruning/LUT boundaries. */
         const float *kr = raw + (size_t)t*LUT_KV_D_HEAD;
         float dot = 0.0f;
-        for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq->q_perm[j] * kr[j];
+        for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += q[j] * kr[j];
         scores[t] = dot;
     }
-    for (int t = count; t < 64; ++t) scores[t] = -INFINITY;
+}
+
+NEON_INLINE void neon_accumulate_scores(const float scores[64], int count, const lut_v_page64_t *vp,
+                                        const neon_exp_table_t *lut, float tau, lut_kv_partial_t *part,
+                                        lut_kv_profile_t *prof) {
     float peaks[2] = {neon_max32(scores), neon_max32(scores + 32)};
     int groups = count > 32 ? 2 : 1;
     if (prof) {
@@ -233,8 +220,47 @@ static void neon_attend_page(const neon_page_source_t *src, int p, const prepare
             if (prof) ++prof->groups_skipped;
             continue;
         }
-        neon_eval_sub(scores + sub*32, peak, src->v + phys, sub, lut, part);
+        neon_eval_sub(scores + sub*32, peak, vp, sub, lut, part);
     }
+}
+
+LUT_KV_TARGET_NEON
+static void neon_attend_page(const neon_page_source_t *src, int p, const prepared_q_t *pq,
+                             const neon_exp_table_t *lut, float tau, lut_kv_partial_t *part,
+                             lut_kv_profile_t *prof) {
+    int phys = src->table ? src->table[p] : p;
+    int count = 64;
+    if (src->tokens && src->tokens - 64*p < count) count = src->tokens - 64*p;
+    float scores[64];
+    const float *raw;
+    int raw_count;
+    if (p < src->packed_pages) {
+        neon_score_page(pq, src->k + phys, scores);
+        raw = src->k_sink;
+        raw_count = (p == 0 && raw) ? src->sink_len : 0;
+    } else {
+        raw = src->k_tail + (size_t)(p - src->packed_pages)*64*LUT_KV_D_HEAD;
+        raw_count = count;
+    }
+    neon_score_raw_rows(pq->q_perm, raw, raw_count, scores);
+    for (int t = count; t < 64; ++t) scores[t] = -INFINITY;
+    neon_accumulate_scores(scores, count, src->v + phys, lut, tau, part, prof);
+}
+
+LUT_KV_TARGET_NEON
+static float neon_score_sealed(const lut_k_page64_t *kp, const float *sink, int n_sink,
+                               const prepared_q_t *pq, float scores[64]) {
+    neon_score_page(pq, kp, scores);
+    neon_score_raw_rows(pq->q_perm, sink, n_sink, scores);
+    return fmaxf(neon_max32(scores), neon_max32(scores + 32));
+}
+
+LUT_KV_TARGET_NEON
+static void neon_consume_sealed(const lut_v_page64_t *vp, const float scores[64], float tau,
+                                lut_kv_partial_t *part, lut_kv_profile_t *prof) {
+    const neon_exp_table_t lut = { vld1q_u8_x4(g_exp2_mxfp4_lut),
+                                   vld1q_u8_x4(g_exp2_mxfp4_lut + 64) };
+    neon_accumulate_scores(scores, 64, vp, &lut, tau, part, prof);
 }
 
 LUT_KV_TARGET_NEON

@@ -6,10 +6,10 @@ High-level Python wrapper for KTransformers' multi-core SIMD hybrid quantized
 KV-Cache Attention operator (`kt_kernel_ext.lut_kv`):
   - Fixed 4x32 Post-RoPE Sym-INT2 Keys (2.50 bpw, BOS sink FP16, zero rotation)
   - Unrotated zero-search OCP MXFP4 Values (4.25 bpw) -> ~3.38 bpw total KV
-  - Standard BLASST dynamic block sparsity + NUMA-local 64-token Paged KV Pool
+  - Standard BLASST dynamic block sparsity + NUMA-local 128-token pages with two 64-token packed subpages
 
 Provides:
-  1. `KTLutKVPageManager`: physical 64-token page pool & block-table manager
+  1. `KTLutKVPageManager`: physical 128-token page pool & block-table manager
   2. `KTLutKVCache`: native `transformers.cache_utils.Cache` subclass supporting
      Cold Prefill, Chunked Prefill / Multi-Turn (via exact LSE fusion), and
      fused single-barrier Decode (`append_and_forward`) on both CPU-only and
@@ -200,19 +200,24 @@ class KTLutKVTimingStats:
         self.decode_kernel_s = 0.0
 
 
+LUT_KV_PAGE_SIZE = 128
+
+
 class KTLutKVPageManager:
     """
-    Physical 64-token page pool allocator and contiguous `int32` block-table manager.
+    Physical 128-token page pool allocator and contiguous `int32` block-table manager.
 
     All Transformer layers for a sequence share the same logical-to-physical
     page table (`block_table[logical_p] -> phys_p`), matching vLLM/SGLang
-    PagedAttention semantics while each layer indexes into its own NUMA-local
-    `k_pool[layer, local_hk, phys_p]` and `v_pool[layer, local_hk, phys_p]`.
+    PagedAttention semantics. Within each layer and KV head the compressed
+    subpages for physical page p occupy adjacent slots 2*p and 2*p+1.
     """
 
-    def __init__(self, max_pages: int, page_size: int = 64, shuffle_free_pool: bool = False, seed: int = 0) -> None:
+    def __init__(self, max_pages: int, page_size: int = LUT_KV_PAGE_SIZE, shuffle_free_pool: bool = False, seed: int = 0) -> None:
         if max_pages <= 0:
             raise ValueError(f"max_pages must be positive, got {max_pages}")
+        if page_size != LUT_KV_PAGE_SIZE:
+            raise ValueError(f"LUT-KV uses {LUT_KV_PAGE_SIZE}-token logical pages, got page_size={page_size}")
         self.max_pages = int(max_pages)
         self.page_size = int(page_size)
         page_ids = list(range(self.max_pages))
@@ -318,9 +323,9 @@ class KTLutKVCache(Cache):
         self.q_head_num = int(q_head_num)
         self.kv_head_num = int(kv_head_num)
         self.head_dim = 128
-        self.page_size = 64
+        self.page_size = int(self.ext.lut_kv.LUTKVConfig().page_size)
         self.max_seq_len = int(max_seq_len)
-        self.max_pages = max(1, (self.max_seq_len + self.page_size - 1) // self.page_size + 1)
+        self.max_pages = max(1, (self.max_seq_len + self.page_size - 1) // self.page_size)
         self.sink_tokens = int(sink_tokens)
         self.blasst_a = float(blasst_a)
         self.enable_split_kv = int(enable_split_kv)
