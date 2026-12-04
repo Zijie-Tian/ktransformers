@@ -286,8 +286,8 @@ class CMakeBuild(build_ext):
         Checks if multi-variant build is requested (CPUINFER_BUILD_ALL_VARIANTS=1)
         and routes to the appropriate build method.
         """
-        if _env_get_bool("CPUINFER_BUILD_ALL_VARIANTS", False):
-            # Build all 3 variants (AMX, AVX512, AVX2)
+        if _env_get_bool("CPUINFER_BUILD_ALL_VARIANTS", False) and platform.machine().lower() in ("x86_64", "amd64"):
+            # The multi-variant wheel contains x86 ISA builds.
             self.build_multi_variants(ext)
         else:
             # Build single variant (original behavior)

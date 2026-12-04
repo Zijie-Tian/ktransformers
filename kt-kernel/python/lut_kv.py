@@ -24,6 +24,7 @@ from collections import deque
 from dataclasses import dataclass
 import math
 import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -91,9 +92,19 @@ def _get_kt_kernel_ext():
     return _ext
 
 
+def available_numa_nodes() -> List[int]:
+    """NUMA nodes with at least one CPU in this process's affinity mask."""
+    if not hasattr(os, "sched_getaffinity"):
+        return [0]
+    cpus = os.sched_getaffinity(0)
+    nodes = {int(node.name[4:]) for cpu in cpus
+             for node in Path(f"/sys/devices/system/cpu/cpu{cpu}").glob("node[0-9]*")}
+    return sorted(nodes) or [0]
+
+
 def get_or_create_cpuinfer(
-    cpuinfer_threads: int = 24,
-    threadpool_count: int = 2,
+    cpuinfer_threads: Optional[int] = None,
+    threadpool_count: Optional[int] = None,
     numa_nodes: Optional[Sequence[int]] = None,
 ):
     """Return a process-wide shared `CPUInfer` instance (reuses `_MoEBase` singleton if active)."""
@@ -113,6 +124,14 @@ def get_or_create_cpuinfer(
 
     ext = _get_kt_kernel_ext()
     cfg = ext.WorkerPoolConfig()
+    nodes = available_numa_nodes()
+    if cpuinfer_threads is None:
+        available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        cpuinfer_threads = min(24, available)
+    if threadpool_count is None:
+        threadpool_count = len(numa_nodes) if numa_nodes is not None else min(2, len(nodes), cpuinfer_threads)
+    if cpuinfer_threads < 1:
+        raise ValueError("cpuinfer_threads must be positive")
     if threadpool_count <= 0:
         raise ValueError(f"threadpool_count must be positive, got {threadpool_count}")
     if cpuinfer_threads < threadpool_count:
@@ -125,7 +144,7 @@ def get_or_create_cpuinfer(
             )
         subpool_numa_map = list(numa_nodes)
     else:
-        subpool_numa_map = list(range(threadpool_count))
+        subpool_numa_map = [nodes[i % len(nodes)] for i in range(threadpool_count)]
 
     subpool_thread_count = [
         cpuinfer_threads // threadpool_count + (1 if i < cpuinfer_threads % threadpool_count else 0)
@@ -283,8 +302,8 @@ class KTLutKVCache(Cache):
         blasst_a: float = 0.0,
         enable_split_kv: int = 1,
         cpuinfer: Any = None,
-        cpuinfer_threads: int = 24,
-        threadpool_count: int = 2,
+        cpuinfer_threads: Optional[int] = None,
+        threadpool_count: Optional[int] = None,
         numa_nodes: Optional[Sequence[int]] = None,
         calib_path: Optional[str] = None,
         auto_calibrate_on_prefill: bool = False,

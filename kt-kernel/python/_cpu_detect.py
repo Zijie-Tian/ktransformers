@@ -1,8 +1,8 @@
 """
 CPU feature detection and optimal kernel loader for kt-kernel.
 
-This module automatically detects CPU capabilities and loads the best available
-kernel variant (AMX, AVX512, or AVX2) at runtime.
+This module loads a native AArch64 extension or selects the best available
+x86 kernel variant (AMX, AVX512, or AVX2).
 
 Environment Variables:
     KT_KERNEL_CPU_VARIANT: Override automatic detection ('amx', 'avx512', 'avx2')
@@ -19,6 +19,7 @@ Example:
 """
 
 import os
+import platform
 
 _VARIANT_LEVEL = {
     "avx2": 0,
@@ -31,6 +32,12 @@ _VARIANT_LEVEL = {
 
 
 def _validate_loaded_variant(detected_variant: str, loaded_variant: str) -> None:
+    if "aarch64" in (detected_variant, loaded_variant):
+        if detected_variant != loaded_variant:
+            raise RuntimeError(
+                f"kt-kernel CPU architecture mismatch: detected={detected_variant}, loaded={loaded_variant}."
+            )
+        return
     detected_level = _VARIANT_LEVEL.get(detected_variant)
     loaded_level = _VARIANT_LEVEL.get(loaded_variant)
     if detected_level is None or loaded_level is None:
@@ -58,11 +65,17 @@ def detect_cpu_features():
         6. AVX2: avx2 (fallback)
 
     Returns:
-        str: Variant name - one of: 'amx', 'avx512_bf16', 'avx512_vbmi',
+        str: Variant name - one of: 'aarch64', 'amx', 'avx512_bf16', 'avx512_vbmi',
              'avx512_vnni', 'avx512_base', 'avx2'
     """
     # Check environment override
     variant = os.environ.get("KT_KERNEL_CPU_VARIANT", "").lower()
+    if platform.machine().lower() in ("aarch64", "arm64"):
+        if variant in _VARIANT_LEVEL:
+            raise RuntimeError(f"KT_KERNEL_CPU_VARIANT={variant} selects an x86 kernel on an AArch64 host.")
+        return "aarch64"
+    if variant == "aarch64":
+        raise RuntimeError("KT_KERNEL_CPU_VARIANT=aarch64 requires an AArch64 host.")
     valid_variants = ["amx", "avx512_bf16", "avx512_vbmi", "avx512_vnni", "avx512_base", "avx2"]
     if variant in valid_variants:
         if os.environ.get("KT_KERNEL_DEBUG") == "1":
@@ -198,7 +211,7 @@ def load_extension(variant):
         amx -> avx512_bf16 -> avx512_vbmi -> avx512_vnni -> avx512_base -> avx2 -> single-variant
 
     Args:
-        variant (str): One of 'amx', 'avx512_bf16', 'avx512_vbmi', 'avx512_vnni', 'avx512_base', 'avx2'
+        variant (str): One of 'aarch64', 'amx', 'avx512_bf16', 'avx512_vbmi', 'avx512_vnni', 'avx512_base', 'avx2'
 
     Returns:
         module: The loaded extension module
@@ -219,9 +232,18 @@ def load_extension(variant):
         # We can't import kt_kernel here (circular import), so use __file__
         kt_kernel_dir = os.path.dirname(os.path.abspath(__file__))
 
-        # Try multi-variant naming first
-        pattern = os.path.join(kt_kernel_dir, f"_kt_kernel_ext_{variant}.*.so")
-        so_files = glob.glob(pattern)
+        if variant == "aarch64":
+            # Native ARM builds use the normal Python extension name. Match the
+            # active interpreter's ABI even when a source checkout has stale builds.
+            from importlib.machinery import EXTENSION_SUFFIXES
+
+            candidates = [os.path.join(kt_kernel_dir, "kt_kernel_ext" + suffix) for suffix in EXTENSION_SUFFIXES]
+            so_files = [path for path in candidates if os.path.isfile(path)]
+            if not so_files:
+                raise ImportError(f"No native AArch64 kt_kernel_ext for this Python ABI in {kt_kernel_dir}")
+        else:
+            pattern = os.path.join(kt_kernel_dir, f"_kt_kernel_ext_{variant}.*.so")
+            so_files = glob.glob(pattern)
 
         if not so_files:
             # Try single-variant naming (fallback for builds without CPUINFER_BUILD_ALL_VARIANTS)
@@ -294,7 +316,7 @@ def initialize():
     Returns:
         tuple: (extension_module, variant_name)
     - extension_module: The loaded C++ extension module
-            - variant_name: String indicating which variant was loaded ('amx', 'avx512', 'avx2')
+            - variant_name: CPU architecture or x86 ISA variant recorded in the extension
 
     Example:
         >>> ext, variant = initialize()
@@ -309,7 +331,8 @@ def initialize():
 
     # Load the appropriate extension
     ext = load_extension(detected_variant)
-    loaded_variant = str(getattr(ext, "__cpu_variant__", detected_variant))
+    metadata_fallback = "unknown" if detected_variant == "aarch64" else detected_variant
+    loaded_variant = str(getattr(ext, "__cpu_variant__", metadata_fallback))
     _validate_loaded_variant(detected_variant, loaded_variant)
 
     if os.environ.get("KT_KERNEL_DEBUG") == "1":

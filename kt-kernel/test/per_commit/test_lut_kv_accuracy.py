@@ -20,6 +20,7 @@ from unittest.mock import patch
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 KT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
 BUILD_DIR = os.path.join(KT_ROOT, "build")
+sys.path.append(os.path.join(KT_ROOT, "python"))
 if BUILD_DIR not in sys.path:
     sys.path.insert(0, BUILD_DIR)
 if KT_ROOT not in sys.path:
@@ -44,6 +45,8 @@ try:
 except Exception:
     pass
 
+from lut_kv import available_numa_nodes
+
 lut_kv = kt_kernel_ext.lut_kv
 
 
@@ -53,9 +56,11 @@ def _cpu_mark(fn):
 
 def make_worker_pool_config(subpool_count: int, threads_per_pool: int):
     cfg = kt_kernel_ext.WorkerPoolConfig()
+    nodes = available_numa_nodes()
+    # Preserve multi-shard test coverage on a single NUMA node.
     cfg.subpool_count = subpool_count
-    cfg.subpool_numa_map = list(range(subpool_count))
-    cfg.subpool_thread_count = [threads_per_pool] * subpool_count
+    cfg.subpool_numa_map = [nodes[i % len(nodes)] for i in range(subpool_count)]
+    cfg.subpool_thread_count = [min(threads_per_pool, max(1, len(os.sched_getaffinity(0)) // subpool_count))] * subpool_count
     return cfg
 
 
@@ -381,7 +386,7 @@ def test_benchmark_ignores_dtype():
     with patch.object(bench_attention, "bench_lut_kv") as run:
         for extra in ([], ["--dtype", "fp32"], ["--dtype", "arbitrary"]):
             bench_attention.main(["--backend", "lut-kv", *extra])
-            run.assert_called_once_with(24, False, "")
+            run.assert_called_once_with(min(24, len(os.sched_getaffinity(0))), False, "")
             run.reset_mock()
 
 
@@ -450,6 +455,28 @@ def test_attention_benchmark_all_backends():
         assert math.isfinite(row["rel_l2"]) and row["rel_l2"] <= max_rel_l2, f"High relative L2: {row}"
 
 
+@_cpu_mark
+def test_lut_wrapper_prefill_benchmark():
+    """Both first prompt and history+chunk must call the wrapper and append exactly once."""
+    from bench import bench_attention
+
+    with tempfile.TemporaryDirectory(prefix="bench_wrapper_") as tmp_dir:
+        path = os.path.join(tmp_dir, "result.json")
+        for history in (0, 65):
+            bench_attention.main(["--backend", "lut-kv", "--phase", "prefill", "--threads", "1",
+                                  "--lengths", "5", "--history-length", str(history), "--io-dtype", "fp16",
+                                  "--warmup", "1", "--iterations", "2", "--json-out", path])
+            with open(path) as f:
+                result = json.load(f)
+            row, = result["rows"]
+            assert row["history"] == history and row["q_len"] == 5
+            assert len(row["sample_ms"]) == 2 and row["median_ms"] > 0
+            assert math.isfinite(row["rel_l2"])
+            if history == 0:
+                assert row["rel_l2"] < 0.01
+            assert result["extension"] == os.path.realpath(kt_kernel_ext.__file__)
+
+
 if __name__ == "__main__":
     print("=" * 72)
     print("KT-Kernel LUT-KV Attention Accuracy & Integration Test Suite")
@@ -457,6 +484,7 @@ if __name__ == "__main__":
     tests = [
         test_benchmark_ignores_dtype,
         test_attention_benchmark_all_backends,
+        test_lut_wrapper_prefill_benchmark,
         test_bulk_vs_incremental_exact_equivalence,
         test_shuffled_page_table_and_split_kv,
         test_all_io_dtypes_fp32_fp16_bf16,

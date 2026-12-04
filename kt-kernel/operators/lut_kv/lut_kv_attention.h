@@ -117,6 +117,9 @@ typedef struct {
 /* Return 1 if current CPU supports Ice Lake AVX-512 (F/BW/DQ/VL/VBMI/VNNI/FMA). */
 int lut_kv_has_avx512(void);
 
+/* Linux AArch64 runtime check for NEON, DotProd, and scalar/vector FP16. */
+int lut_kv_has_neon_dotprod(void);
+
 /* Calibrate offline per-head Fixed 4x32 statistics from `[n_tokens, 128]` post-RoPE K:
  *   - Excludes `[0 .. sink_tokens - 1]` when `n_tokens > sink_tokens` (falls back to all rows
  *     if `n_tokens <= sink_tokens`).
@@ -183,8 +186,8 @@ int lut_kv_attention_decode_scalar(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
                                    float * LUT_KV_RESTRICT out,
                                    lut_kv_profile_t * LUT_KV_RESTRICT prof);
 
-/* Single-core SIMD decode (dispatches to AVX-512 on Ice Lake+, falls back to scalar).
- * Supports both MHA (`n_q == 1`) and GQA (`n_q == 4` or `8`) in a single KV DRAM pass!
+/* Single-core SIMD decode with runtime dispatch to AVX-512, NEON + DotProd, or scalar.
+ * Supports MHA and GQA with queries sharing the same KV head.
  * Uses the exact same `blasst_threshold_scale_factor` semantics as `lut_kv_attention_decode_scalar`.
  */
 int lut_kv_attention_decode(const lut_kv_cache_t * LUT_KV_RESTRICT cache,

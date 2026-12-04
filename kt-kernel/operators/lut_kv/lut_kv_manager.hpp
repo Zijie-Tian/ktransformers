@@ -51,6 +51,7 @@ class TP_LUT_KV {
   const LUTKVConfig& get_config() const { return config; }
   int get_tp_count() const { return tp_count; }
   bool has_avx512() const { return lut_kv_has_avx512() != 0; }
+  bool has_neon_dotprod() const { return lut_kv_has_neon_dotprod() != 0; }
 
   size_t allocated_bytes() const {
     size_t total = 0;

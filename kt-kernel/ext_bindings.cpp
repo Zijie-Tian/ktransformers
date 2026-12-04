@@ -665,7 +665,10 @@ class LUTKVBindings {
 PYBIND11_MODULE(kt_kernel_ext, m) {
   m.def("_bf16_sumsq_ptr", &bf16_sumsq_ptr, py::arg("data_ptr"), py::arg("numel"),
         py::call_guard<py::gil_scoped_release>());
-#if defined(HAVE_AMX)
+#if defined(__aarch64__) || defined(_M_ARM64)
+  m.attr("__cpu_variant__") = "aarch64";
+  m.attr("__int8_kernel__") = "unsupported";
+#elif defined(HAVE_AMX)
   m.attr("__cpu_variant__") = "amx";
   m.attr("__int8_kernel__") = "amx-int8";
 #elif defined(__AVX512BF16__) && defined(__AVX512VNNI__)
@@ -1331,6 +1334,8 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
           py::call_guard<py::gil_scoped_release>());
 
   auto lut_kv_module = m.def_submodule("lut_kv");
+  lut_kv_module.def("has_avx512", [] { return lut_kv_has_avx512() != 0; });
+  lut_kv_module.def("has_neon_dotprod", [] { return lut_kv_has_neon_dotprod() != 0; });
   py::enum_<LUTKVDtype>(lut_kv_module, "LUTKVDtype")
       .value("FP32", LUTKVDtype::FP32)
       .value("FP16", LUTKVDtype::FP16)
@@ -1358,6 +1363,7 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
   py::class_<TP_LUT_KV, std::shared_ptr<TP_LUT_KV>>(lut_kv_module, "TP_LUT_KV")
       .def(py::init([](LUTKVConfig config) { return std::make_shared<TP_LUT_KV>(config); }), py::arg("config"))
       .def("has_avx512", &TP_LUT_KV::has_avx512)
+      .def("has_neon_dotprod", &TP_LUT_KV::has_neon_dotprod)
       .def("tp_count", &TP_LUT_KV::get_tp_count)
       .def("allocated_bytes", &TP_LUT_KV::allocated_bytes)
       .def("active_kv_bytes", &TP_LUT_KV::active_kv_bytes, py::arg("kv_len"))

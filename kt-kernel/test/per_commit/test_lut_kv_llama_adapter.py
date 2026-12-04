@@ -51,8 +51,10 @@ def _cpu_mark(fn):
 def _make_cpuinfer(subpools: int = 2, threads_per: int = 4):
     cfg = kt_kernel_ext.WorkerPoolConfig()
     cfg.subpool_count = subpools
-    cfg.subpool_numa_map = list(range(subpools))
-    cfg.subpool_thread_count = [threads_per] * subpools
+    nodes = kt_lut_kv.available_numa_nodes()
+    cfg.subpool_numa_map = [nodes[i % len(nodes)] for i in range(subpools)]
+    per_pool = min(threads_per, max(1, len(os.sched_getaffinity(0)) // subpools))
+    cfg.subpool_thread_count = [per_pool] * subpools
     return kt_kernel_ext.CPUInfer(cfg)
 
 

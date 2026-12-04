@@ -5,7 +5,9 @@
 Use --backend all --lengths 1024 4096 16384 for matched single-query decode.
 Each backend reads a prepared, repeatedly accessed cache. Calibration, packing,
 layout conversion and the FP32 reference are outside the measured calls.
-Use --backend lut-kv alone for its decode, chunked prefill and packing sweep.
+Use --backend lut-kv alone for its decode, history-only forward and packing sweep.
+--backend lut-kv --phase prefill times the full KTLutKVCache wrapper for a first
+prompt, or for a new chunk if --history-length is supplied.
 
 Author       : Jianwei Dong
 Date         : 2024-08-28 10:32:05
@@ -25,27 +27,34 @@ from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "build"))
+KT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(KT_ROOT / "build"))
 try:
     import kt_kernel_ext
 except ImportError:
     from kt_kernel import kt_kernel_ext
 
-def make_pool_config(total_threads: int):
+sys.path.insert(1, str(KT_ROOT / "python"))
+
+
+def make_pool_config(total_threads: int, single_node=False):
+    from lut_kv import available_numa_nodes
+
+    nodes = available_numa_nodes()
+    count = 1 if single_node or total_threads % 2 else min(2, len(nodes))
     cfg = kt_kernel_ext.WorkerPoolConfig()
-    if total_threads == 1:
-        cfg.subpool_count = 1
-        cfg.subpool_numa_map = [0]
-        cfg.subpool_thread_count = [1]
-    elif total_threads % 2 == 0:
-        cfg.subpool_count = 2
-        cfg.subpool_numa_map = [0, 1]
-        cfg.subpool_thread_count = [total_threads // 2, total_threads // 2]
-    else:
-        cfg.subpool_count = 1
-        cfg.subpool_numa_map = [0]
-        cfg.subpool_thread_count = [total_threads]
+    cfg.subpool_count = count
+    cfg.subpool_numa_map = nodes[:count]
+    cfg.subpool_thread_count = [total_threads // count] * count
     return cfg
+
+
+def extension_info():
+    info = {"extension": str(Path(kt_kernel_ext.__file__).resolve())}
+    lut = getattr(kt_kernel_ext, "lut_kv", None)
+    for key, probe in (("lut_neon_dotprod", "has_neon_dotprod"), ("lut_avx512", "has_avx512")):
+        info[key] = getattr(lut, probe)() if hasattr(lut, probe) else None
+    return info
 
 
 def build_realistic_layer_kv(kv_len: int, q_head_num: int, kv_head_num: int, q_len: int, dtype: torch.dtype, seed: int = 42):
@@ -268,6 +277,7 @@ def bench_lut_kv(threads, scaling, json_out):
         "prefill": [],
         "pack": [],
         "scaling": [],
+        **extension_info(),
     }
 
     print("=" * 98)
@@ -322,8 +332,8 @@ def bench_lut_kv(threads, scaling, json_out):
                         }
                     )
 
-    # 2. Chunked Prefill (Llama-3.1-8B, L_hist=16K, q_len=64)
-    print("\n[2] Chunked Prefill (Llama-3.1-8B, L_hist=16384, q_len=64)")
+    # 2. Native history attention used in chunked prefill (no local attention or append)
+    print("\n[2] Chunked Prefill: history forward only (Llama-3.1-8B, L_hist=16384, q_len=64)")
     print(f"{'Mode':<8} {'Call':<7} | {'Warm (ms)':>10} {'Cold (ms)':>10} {'Cold Q-tok/s':>13}")
     print("-" * 58)
     cold_layers_16k = choose_cold_layers(8, 16384)
@@ -435,7 +445,7 @@ def prepare_decode(backend, fmt, q, k, v, cpuinfer, threads):
         alpha = 0.0 if fmt == "exact" else 1.0
         config = ext.LUTKVConfig(1, q_heads, kv_heads, pages, 4, alpha, 1, cpuinfer.backend_)
         cache = ext.TP_LUT_KV(config)
-        dtype = ext.LUTKVDtype.BF16
+        dtype = ext.LUTKVDtype.FP16 if q.dtype == torch.float16 else ext.LUTKVDtype.BF16
         table = torch.arange(pages, dtype=torch.int32)
         out = torch.empty_like(q)
         cache.calibrate_layer(0, k.data_ptr(), min(length, 4096), dtype)
@@ -477,7 +487,7 @@ def prepare_decode(backend, fmt, q, k, v, cpuinfer, threads):
 
 
 @torch.inference_mode()
-def compare_decode(backends, lengths, threads, warmup, iterations, json_out):
+def compare_decode(backends, lengths, threads, warmup, iterations, json_out, io_dtype):
     # Legacy KVCache uses only the first subpool. Give both KT kernels the
     # same single NUMA pool with the full requested worker count.
     os.environ.setdefault("KT_WORKER_SPIN_US", "0")
@@ -491,7 +501,7 @@ def compare_decode(backends, lengths, threads, warmup, iterations, json_out):
         q, k, v = build_realistic_layer_kv(length, 32, 8, 1, torch.bfloat16, seed=123)
         # Use values exactly representable in both BF16 and FP16, including
         # tiny values near the FP16 subnormal boundary.
-        q, k, v = (x.half().bfloat16() for x in (q, k, v))
+        q, k, v = (x.half().to(io_dtype) for x in (q, k, v))
         query, keys, values = grouped_inputs(q, k, v, torch.float32)
         weights = ((query @ keys.transpose(-1, -2)) / math.sqrt(k.shape[-1])).softmax(dim=-1)
         reference = (weights @ values).flatten()
@@ -499,11 +509,7 @@ def compare_decode(backends, lengths, threads, warmup, iterations, json_out):
         pool = None
         for backend, formats in backends.items():
             if backend != "torch-sdpa" and pool is None:
-                cfg = kt_kernel_ext.WorkerPoolConfig()
-                cfg.subpool_count = 1
-                cfg.subpool_numa_map = [0]
-                cfg.subpool_thread_count = [threads]
-                pool = kt_kernel_ext.CPUInfer(cfg)
+                pool = kt_kernel_ext.CPUInfer(make_pool_config(threads, single_node=True))
             for fmt in formats:
                 run = prepare_decode(backend, fmt, q, k, v, pool, threads)
                 for _ in range(warmup):
@@ -529,8 +535,85 @@ def compare_decode(backends, lengths, threads, warmup, iterations, json_out):
         path.parent.mkdir(parents=True, exist_ok=True)
         meta = dict(threads=threads, seed=123, warmup=warmup, iterations=iterations, cpu_affinity=sorted(os.sched_getaffinity(0)),
                     kt_worker_spin_us=os.environ["KT_WORKER_SPIN_US"], omp_wait_policy=os.environ.get("OMP_WAIT_POLICY"),
-                    torch_version=str(torch.__version__), q_heads=32, kv_heads=8, head_dim=128, q_len=1, rows=rows)
+                    torch_version=str(torch.__version__), io_dtype=str(io_dtype), q_heads=32, kv_heads=8,
+                    head_dim=128, q_len=1, rows=rows, **extension_info())
         path.write_text(json.dumps(meta, indent=2))
+
+
+@torch.inference_mode()
+def bench_wrapper_prefill(lengths, history, threads, dtype, device, alpha, warmup, iterations, json_out):
+    from lut_kv import KTLutKVCache
+
+    os.environ.setdefault("KT_WORKER_SPIN_US", "0")
+    torch.set_num_threads(threads)
+    pool = kt_kernel_ext.CPUInfer(make_pool_config(threads, single_node=True))
+    hq, hk, d = 32, 8, 128
+    scale = 1 / math.sqrt(d)
+    rows = []
+    print(f"LUT-KV wrapper prefill | device={device} | Q/KV heads={hq}/{hk} | {dtype} | "
+          f"KT workers={threads} | history={history} | a={alpha} | single layer")
+    for length in lengths:
+        q, k, v = build_realistic_layer_kv(history + length, hq, hk, length, dtype, seed=123)
+        cache = KTLutKVCache(1, hq, hk, max_seq_len=history + length, blasst_a=alpha, cpuinfer=pool)
+        # Fixed calibration for every sample, independent of the future prompt.
+        _, k_cal, _ = build_realistic_layer_kv(256, hq, hk, 1, dtype, seed=456)
+        cache.calibrate_layer(0, k_cal)
+        query, keys, values = (x.to(device).transpose(0, 1).unsqueeze(0)
+                               for x in (q, k[history:], v[history:]))
+        samples = []
+        for i in range(warmup + iterations):
+            cache.reset()
+            if history:
+                # Materialize the same prefix outside each sample. update() reserves its
+                # page table; the benchmark needs its K/V but no prior attention outputs.
+                hist_k, hist_v = (x[:history].transpose(0, 1).unsqueeze(0) for x in (k, v))
+                cache.update(hist_k, hist_v, 0)
+                cache._run_append_kv(0, k[:history], v[:history], kv_len_before=0)
+                cache.crop(history)  # Discard the pending HF attention step for this prefix.
+            if device == "cuda":
+                torch.cuda.synchronize()
+            start = time.perf_counter_ns()
+            new_k, new_v = cache.update(keys, values, 0)
+            out = cache.attention_forward(0, query, new_k, new_v, attention_mask=None, scale=scale)
+            if device == "cuda":
+                torch.cuda.synchronize()
+            elapsed_ms = (time.perf_counter_ns() - start) / 1e6
+            if cache.get_seq_length() != history + length or cache.op.get_layer_kv_len(0) != history + length:
+                raise RuntimeError("Wrapper and native cache must both include the appended chunk")
+            if i >= warmup:
+                samples.append(elapsed_ms)
+
+        # Check actual token/head layout, visibility and scale against full-history FP32
+        # attention at the first, middle and last new queries. Avoid an L x L reference.
+        positions = sorted({0, length // 2, length - 1})
+        refs = []
+        for pos in positions:
+            visible = history + pos + 1
+            scores = torch.einsum("hgd,thd->hgt", q[pos].float().reshape(hk, hq//hk, d), k[:visible].float())
+            refs.append(torch.einsum("hgt,thd->hgd", (scores * scale).softmax(-1), v[:visible].float()).reshape(hq, d))
+        ref = torch.stack(refs).flatten()
+        if tuple(out.shape) != (1, length, hq, d) or not torch.isfinite(out).all().item():
+            raise RuntimeError("Invalid prefill output")
+        actual = out[0, positions].float().cpu().flatten()
+        rel_l2 = ((actual - ref).norm() / ref.norm()).item()
+        cosine = torch.nn.functional.cosine_similarity(actual, ref, dim=0).item()
+        ms = median(samples)
+        rows.append(dict(history=history, q_len=length, median_ms=ms, sampled_positions=positions,
+                         cosine=cosine, rel_l2=rel_l2, sample_ms=samples))
+        print(f"history={history}  q_len={length}  median_ms={ms:.3f}  cosine={cosine:.6f}  rel_l2={rel_l2:.6f}")
+
+    if json_out:
+        path = Path(json_out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        metadata = dict(
+            phase="prefill", backend="lut-kv", threads=threads, device=device, io_dtype=str(dtype),
+            blasst_a=alpha, seed=123, calibration_seed=456, warmup=warmup, iterations=iterations,
+            q_heads=hq, kv_heads=hk, head_dim=d, cpu_affinity=sorted(os.sched_getaffinity(0)),
+            torch_version=str(torch.__version__),
+            scope="update + attention_forward including KV append; fixed calibration and prefix setup excluded",
+            rows=rows, **extension_info(),
+        )
+        path.write_text(json.dumps(metadata, indent=2))
 
 
 def main(argv=None):
@@ -539,17 +622,44 @@ def main(argv=None):
                         help="all compares full-history decode on identical inputs")
     parser.add_argument("--dtype", help="KVCache: fp16/q4_0/q8_0. Torch: fp16/bf16/fp32. Ignored by LUT-KV.")
     parser.add_argument("--threads", type=int,
-                        help="Comparison workers on one NUMA node (default 1); standalone LUT-KV defaults to 24")
+                        help="Comparison workers on one NUMA node (default 1); standalone LUT-KV uses up to 24 available CPUs")
     parser.add_argument("--scaling", action="store_true", help="Include the standalone LUT-KV scaling sweep")
     parser.add_argument("--json-out", default="")
-    parser.add_argument("--lengths", type=int, nargs="+", help="Shared decode history lengths (tokens)")
+    parser.add_argument("--lengths", type=int, nargs="+", help="Decode history lengths, or new prompt lengths for --phase prefill (tokens)")
     parser.add_argument("--iterations", type=int, help="Timed calls per comparison (default 30)")
     parser.add_argument("--warmup", type=int, help="Untimed calls per comparison (default 5)")
+    parser.add_argument("--phase", choices=("decode", "prefill"), default="decode",
+                        help="prefill measures a complete LUT-KV wrapper call including KV append")
+    parser.add_argument("--io-dtype", choices=("fp16", "bf16"),
+                        help="LUT input/output dtype (matched decode default bf16; wrapper prefill default fp16)")
+    parser.add_argument("--history-length", type=int, default=0, help="Prepared history length for wrapper prefill")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Compute device for wrapper prefill")
+    parser.add_argument("--blasst-a", type=float, default=0.0, help="LUT history pruning threshold for wrapper prefill")
     args = parser.parse_args(argv)
     if (args.threads is not None and args.threads < 1) or (args.lengths and min(args.lengths) < 1):
         parser.error("threads and lengths must be positive")
-    if args.backend == "lut-kv" and args.lengths is None and args.iterations is None and args.warmup is None:
-        bench_lut_kv(args.threads or 24, args.scaling, args.json_out)
+    if args.threads is not None and args.threads > len(os.sched_getaffinity(0)):
+        parser.error("--threads exceeds the CPUs available to this process")
+    if args.phase == "prefill":
+        if args.backend != "lut-kv" or args.scaling or args.dtype is not None:
+            parser.error("wrapper prefill uses --backend lut-kv; specify its I/O type with --io-dtype")
+        if args.history_length < 0 or not math.isfinite(args.blasst_a) or args.blasst_a < 0:
+            parser.error("history length and pruning threshold must be non-negative and finite")
+        if ((args.lengths and min(args.lengths) <= 1)
+                or (args.iterations is not None and args.iterations < 1)
+                or (args.warmup is not None and args.warmup < 0)):
+            parser.error("prefill needs at least two new tokens, positive iterations and non-negative warmup")
+        if args.device == "cuda" and not torch.cuda.is_available():
+            parser.error("--device cuda needs a CUDA-enabled PyTorch and device")
+        bench_wrapper_prefill(args.lengths or [128, 512, 1024], args.history_length, args.threads or 1,
+                              torch.bfloat16 if args.io_dtype == "bf16" else torch.float16, args.device,
+                              args.blasst_a, 1 if args.warmup is None else args.warmup,
+                              5 if args.iterations is None else args.iterations, args.json_out)
+        return
+    if args.device != "cpu" or args.history_length != 0 or args.blasst_a != 0:
+        parser.error("--device cuda, --history-length and --blasst-a apply to wrapper prefill")
+    if args.backend == "lut-kv" and args.lengths is None and args.iterations is None and args.warmup is None and args.io_dtype is None:
+        bench_lut_kv(args.threads or min(24, len(os.sched_getaffinity(0))), args.scaling, args.json_out)
         return
     if args.scaling:
         parser.error("--scaling applies to the standalone LUT-KV sweep")
@@ -568,7 +678,8 @@ def main(argv=None):
         if fmt not in FORMATS[args.backend]:
             parser.error(f"{args.backend} supports: {', '.join(FORMATS[args.backend])}")
         backends = {args.backend: (fmt,)}
-    compare_decode(backends, args.lengths or [1024, 4096, 16384], args.threads or 1, warmup, iterations, args.json_out)
+    compare_decode(backends, args.lengths or [1024, 4096, 16384], args.threads or 1, warmup, iterations, args.json_out,
+                   torch.float16 if args.io_dtype == "fp16" else torch.bfloat16)
 
 
 if __name__ == "__main__":

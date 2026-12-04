@@ -1,5 +1,6 @@
 /* Single-Core SIMD Hybrid KV-Cache Attention (`D_HEAD = 128`):
  *   - Portable C11 scalar reference (`lut_kv_attention_decode_scalar`)
+ *   - AArch64 Advanced SIMD + DotProd + FP16 microkernel
  *   - Ice Lake-SP AVX-512F/BW/DQ/VL/VBMI/VNNI/FMA/F16C microkernel (`lut_kv_attention_decode`)
  *
  * Perf-guided v2 microarchitectural optimizations (Intel Xeon Silver 4310 / Sunny Cove):
@@ -33,8 +34,22 @@
     __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vnni,fma,f16c")))
 #define LUT_KV_ALWAYS_INLINE \
     LUT_KV_TARGET_AVX512 __attribute__((always_inline)) static inline
+#elif defined(__aarch64__) && defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+#include <arm_neon.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#define LUT_KV_AVX512_BUILD 0
+#define LUT_KV_NEON_BUILD 1
+#if defined(__clang__)
+#define LUT_KV_TARGET_NEON __attribute__((target("dotprod,fullfp16")))
+#else
+#define LUT_KV_TARGET_NEON __attribute__((target("arch=armv8.2-a+dotprod+fp16")))
+#endif
 #else
 #define LUT_KV_AVX512_BUILD 0
+#endif
+#ifndef LUT_KV_NEON_BUILD
+#define LUT_KV_NEON_BUILD 0
 #endif
 
 #define LOG2_E_F 1.4426950408889634f
@@ -168,6 +183,15 @@ int lut_kv_has_avx512(void) {
            __builtin_cpu_supports("avx512vbmi") &&
            __builtin_cpu_supports("avx512vnni") &&
            __builtin_cpu_supports("fma");
+#else
+    return 0;
+#endif
+}
+
+int lut_kv_has_neon_dotprod(void) {
+#if LUT_KV_NEON_BUILD
+    const unsigned long required = HWCAP_ASIMD | HWCAP_ASIMDDP | HWCAP_FPHP | HWCAP_ASIMDHP;
+    return (getauxval(AT_HWCAP) & required) == required;
 #else
     return 0;
 #endif
@@ -547,6 +571,10 @@ static void pack_k_page64_nosearch_avx512(const float * restrict k_rows,
 }
 #endif
 
+#if LUT_KV_NEON_BUILD
+#include "lut_kv_neon_pack.inc"
+#endif
+
 static void pack_k_page64(const float * restrict k_rows,
                           int count,
                           int skip_prefix,
@@ -555,6 +583,11 @@ static void pack_k_page64(const float * restrict k_rows,
 #if LUT_KV_AVX512_BUILD
     if (!mse_clip_search && lut_kv_has_avx512()) {
         pack_k_page64_nosearch_avx512(k_rows, count, skip_prefix, dst);
+        return;
+    }
+#elif LUT_KV_NEON_BUILD
+    if (!mse_clip_search && lut_kv_has_neon_dotprod()) {
+        pack_k_page64_nosearch_neon(k_rows, count, skip_prefix, dst);
         return;
     }
 #endif
@@ -936,6 +969,11 @@ static void pack_v_page64(const float * restrict v_rows,
         pack_v_page64_avx512(v_rows, count, mse_scale_search, dst);
         return;
     }
+#elif LUT_KV_NEON_BUILD
+    if (!mse_scale_search && lut_kv_has_neon_dotprod()) {
+        pack_v_page64_nosearch_neon(v_rows, count, dst);
+        return;
+    }
 #endif
     pack_v_page64_scalar(v_rows, count, mse_scale_search, dst);
 }
@@ -1117,11 +1155,22 @@ float lut_kv_blasst_log2_thresh(float threshold_scale_factor, int l_kv) {
     return (float)log2(lambda);
 }
 
+static inline float accumulate_k_score(float score, int centered_sum, float scale) {
+    float product = (float)centered_sum * scale;
+#if LUT_KV_NEON_BUILD
+    /* Keep the rounding boundary identical to neon_scale_scores on GCC and Clang. */
+    __asm__("" : "+w"(product));
+#endif
+    return score + product;
+}
+
 static inline uint8_t lookup_exp2_mxfp4_scalar(float x) {
-    int idx = (int)nearbyintf(x * 28.0f + 58.0f);
-    if (idx < 0) idx = 0;
-    else if (idx > 127) idx = 127;
-    return g_exp2_mxfp4_lut[idx];
+    float idx = nearbyintf(x * 28.0f + 58.0f);
+    /* A zero UE8M0 scale can yield a large negative sentinel. Clamp in
+     * floating point before converting it to an integer table index. */
+    if (!(idx > 0.0f)) return g_exp2_mxfp4_lut[0];
+    if (idx >= 127.0f) return g_exp2_mxfp4_lut[127];
+    return g_exp2_mxfp4_lut[(int)idx];
 }
 
 static inline int floor_exp_mxfp4(float peak_val) {
@@ -1246,7 +1295,7 @@ int lut_kv_attention_decode_scalar(const lut_kv_cache_t * restrict cache,
                             sum_u += (int)u0 + 2 * (int)u1;
                         }
                         float hs = fp16_bits_to_fp32(kp->half_scales[b][t]);
-                        scores[t] += (float)(sum_u - 1008) * (hs * ls);
+                        scores[t] = accumulate_k_score(scores[t], sum_u - 1008, hs * ls);
                     }
                 }
                 if (p == 0 && cache->k_sink_len > 0) {
@@ -1883,7 +1932,9 @@ static int lut_kv_attention_decode_avx512_impl(const lut_kv_cache_t * restrict c
     return 0;
 }
 
-#endif /* LUT_KV_AVX512_BUILD */
+#elif LUT_KV_NEON_BUILD
+#include "lut_kv_neon_decode.inc"
+#endif
 
 int lut_kv_attention_decode(const lut_kv_cache_t * restrict cache,
                             const float * restrict q_in,
@@ -1901,6 +1952,9 @@ int lut_kv_attention_decode(const lut_kv_cache_t * restrict cache,
         return lut_kv_attention_decode_avx512_impl(
             cache, q_in, n_q, scale, tau_log2, out, prof);
     }
+#elif LUT_KV_NEON_BUILD
+    if (lut_kv_has_neon_dotprod())
+        return decode_neon(cache, q_in, n_q, scale, tau_log2, out, prof);
 #endif
     return lut_kv_attention_decode_scalar(
         cache, q_in, n_q, scale, blasst_threshold_scale_factor, out, prof);
@@ -2027,7 +2081,7 @@ static void decode_query_paged_full_scalar(const lut_k_page64_t * restrict k_poo
                     sum_u += (int)u0 + 2 * (int)u1;
                 }
                 float hs = fp16_bits_to_fp32(kp->half_scales[b][t]);
-                scores[t] += (float)(sum_u - 1008) * (hs * ls);
+                scores[t] = accumulate_k_score(scores[t], sum_u - 1008, hs * ls);
             }
         }
         if (p == 0 && k_sink && k_sink_len > 0) {
@@ -2408,6 +2462,15 @@ int lut_kv_attention_paged_full_pages(const lut_k_page64_t * restrict k_pool,
                                       pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
         return 0;
     }
+#elif LUT_KV_NEON_BUILD
+    if (lut_kv_has_neon_dotprod()) {
+        const neon_page_source_t source = {
+            .k = k_pool, .v = v_pool, .table = page_table,
+            .k_sink = k_sink, .sink_len = k_sink_len, .packed_pages = p_end
+        };
+        neon_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
+        return 0;
+    }
 #endif
     for (int qi = 0; qi < n_q; ++qi) {
         decode_query_paged_full_scalar(k_pool, v_pool, page_table, k_sink, k_sink_len,
@@ -2431,6 +2494,11 @@ int lut_kv_attention_raw_tail(const float * restrict k_tail_cp,
 #if LUT_KV_AVX512_BUILD
     if (lut_kv_has_avx512()) {
         attend_raw_tail_avx512_impl(k_tail_cp, v_tail_raw, tail_len, pq_arr, n_q, parts);
+        return 0;
+    }
+#elif LUT_KV_NEON_BUILD
+    if (lut_kv_has_neon_dotprod()) {
+        neon_raw_tail(k_tail_cp, v_tail_raw, tail_len, pq_arr, n_q, parts);
         return 0;
     }
 #endif

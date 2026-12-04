@@ -1,7 +1,11 @@
 #ifndef CPUINFER_OPERATOR_LUT_KV_TP_HPP
 #define CPUINFER_OPERATOR_LUT_KV_TP_HPP
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__AVX2__) || defined(__AVX512F__)
 #include <immintrin.h>
+#endif
 #include <stdlib.h>
 
 #include <algorithm>
@@ -135,6 +139,12 @@ inline void load_row128_to_f32(const void* src_base, size_t row_idx, LUTKVDtype 
       __m128i vh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
       _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(vh));
     }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    for (int i = 0; i < LUT_KV_D_HEAD; i += 8) {
+      float16x8_t half = vreinterpretq_f16_u16(vld1q_u16(p + i));
+      vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(half)));
+      vst1q_f32(dst + i + 4, vcvt_f32_f16(vget_high_f16(half)));
+    }
 #else
     for (int i = 0; i < LUT_KV_D_HEAD; ++i) dst[i] = fp16_bits_to_f32_scalar(p[i]);
 #endif
@@ -151,6 +161,10 @@ inline void load_row128_to_f32(const void* src_base, size_t row_idx, LUTKVDtype 
       __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
       __m256i vu = _mm256_slli_epi32(_mm256_cvtepu16_epi32(vb), 16);
       _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(vu));
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    for (int i = 0; i < LUT_KV_D_HEAD; i += 4) {
+      vst1q_f32(dst + i, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(p + i), 16)));
     }
 #else
     for (int i = 0; i < LUT_KV_D_HEAD; ++i) dst[i] = bf16_bits_to_f32_scalar(p[i]);
@@ -176,6 +190,12 @@ inline void store_f32_to_row128(const float* src, void* dst_base, size_t row_idx
       __m128i vh = _mm256_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
       _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i), vh);
     }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    for (int i = 0; i < LUT_KV_D_HEAD; i += 8) {
+      float16x4_t lo = vcvt_f16_f32(vld1q_f32(src + i));
+      float16x8_t half = vcvt_high_f16_f32(lo, vld1q_f32(src + i + 4));
+      vst1q_u16(p + i, vreinterpretq_u16_f16(half));
+    }
 #else
     for (int i = 0; i < LUT_KV_D_HEAD; ++i) p[i] = f32_to_fp16_bits_scalar(src[i]);
 #endif
@@ -195,6 +215,17 @@ inline void store_f32_to_row128(const float* src, void* dst_base, size_t row_idx
       __m512i qnan = _mm512_or_si512(_mm512_srli_epi32(vu, 16), v_qnan_bit);
       __m512i res32 = _mm512_mask_mov_epi32(rounded, nan_mask, qnan);
       _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + i), _mm512_cvtepi32_epi16(res32));
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    for (int i = 0; i < LUT_KV_D_HEAD; i += 4) {
+      uint32x4_t bits = vreinterpretq_u32_f32(vld1q_f32(src + i));
+      uint32x4_t mag = vandq_u32(bits, vdupq_n_u32(0x7fffffff));
+      uint32x4_t nan = vcgtq_u32(mag, vdupq_n_u32(0x7f800000));
+      uint32x4_t upper = vshrq_n_u32(bits, 16);
+      uint32x4_t bias = vaddq_u32(vdupq_n_u32(0x7fff), vandq_u32(upper, vdupq_n_u32(1)));
+      uint32x4_t rounded = vshrq_n_u32(vaddq_u32(bits, bias), 16);
+      uint32x4_t quiet_nan = vorrq_u32(upper, vdupq_n_u32(0x40));
+      vst1_u16(p + i, vmovn_u32(vbslq_u32(nan, quiet_nan, rounded)));
     }
 #else
     for (int i = 0; i < LUT_KV_D_HEAD; ++i) p[i] = f32_to_bf16_bits_scalar(src[i]);

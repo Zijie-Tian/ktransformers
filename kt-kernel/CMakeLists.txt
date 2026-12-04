@@ -736,6 +736,12 @@ set(ALL_SOURCES ${SOURCE_DIR1} ${SOURCE_DIR2} ${SOURCE_DIR3} ${SOURCE_DIR4} ${SO
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/bf16_sumsq.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
 # LUT-KV attention relies on exact IEEE -INFINITY / NaN handling for BLASST thresholds and MXFP4 guards.
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/operators/lut_kv/lut_kv_attention.c PROPERTIES COMPILE_OPTIONS "-O3;-std=c11;-fno-fast-math")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    # Optional DotProd/FP16 kernels carry their own target attribute. Keep the
+    # HWCAP dispatcher and scalar reference safe on baseline AArch64.
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/operators/lut_kv/lut_kv_attention.c
+                 APPEND PROPERTY COMPILE_OPTIONS -march=armv8-a)
+endif()
 
 file(GLOB_RECURSE FMT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"
