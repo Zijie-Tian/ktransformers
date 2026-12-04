@@ -10,9 +10,12 @@ Covers:
   5. Edge sequence lengths (`kv_len = 1, 4, 17, 63, 64, 65`) and `kv_bpw` memory footprint
 """
 
+import json
 import math
 import os
 import sys
+import tempfile
+from unittest.mock import patch
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 KT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
@@ -370,11 +373,90 @@ def test_edge_lengths_and_memory_bpw():
     assert 3.35 <= bpw_4k <= 3.42, f"Unexpected bpw at 4K: {bpw_4k}"
 
 
+@_cpu_mark
+def test_benchmark_ignores_dtype():
+    # Exercise the real CLI parser without running the entire performance sweep in CI.
+    from bench import bench_attention
+
+    with patch.object(bench_attention, "bench_lut_kv") as run:
+        for extra in ([], ["--dtype", "fp32"], ["--dtype", "arbitrary"]):
+            bench_attention.main(["--backend", "lut-kv", *extra])
+            run.assert_called_once_with(24, False, "")
+            run.reset_mock()
+
+
+@_cpu_mark
+def test_attention_benchmark_all_backends():
+    """Every advertised CPU backend must run on the same shapes and report sane accuracy."""
+    from bench import bench_attention
+
+    lengths = (128, 257)
+    expected_formats = {
+        "torch-sdpa": {"fp32", "bf16", "fp16"},
+        "kvcache": {"fp16", "q4_0", "q8_0"},
+        "lut-kv": {"exact", "blasst"},
+    }
+    accuracy_limits = {
+        ("torch-sdpa", "fp32"): (0.99999, 1e-4),
+        ("torch-sdpa", "bf16"): (0.999, 0.04),
+        ("torch-sdpa", "fp16"): (0.999, 0.02),
+        ("kvcache", "fp16"): (0.999, 0.01),
+        ("kvcache", "q4_0"): (0.98, 0.16),
+        ("kvcache", "q8_0"): (0.999, 0.02),
+        ("lut-kv", "exact"): (0.90, 0.50),
+        ("lut-kv", "blasst"): (0.90, 0.50),
+    }
+
+    with tempfile.TemporaryDirectory(prefix="bench_attention_") as tmp_dir:
+        output_path = os.path.join(tmp_dir, "results.json")
+        bench_attention.main(
+            [
+                "--backend",
+                "all",
+                "--lengths",
+                *map(str, lengths),
+                "--threads",
+                "1",
+                "--iterations",
+                "2",
+                "--warmup",
+                "1",
+                "--json-out",
+                output_path,
+            ]
+        )
+        with open(output_path) as results_file:
+            rows = json.load(results_file)["rows"]
+
+    expected_keys = {
+        (backend, format_name, kv_len)
+        for backend, formats in expected_formats.items()
+        for format_name in formats
+        for kv_len in lengths
+    }
+    actual_keys = {(row["backend"], row["format"], row["kv_len"]) for row in rows}
+    assert actual_keys == expected_keys, (
+        "The benchmark must execute every advertised backend/format/length combination; "
+        f"missing={sorted(expected_keys - actual_keys)}, unexpected={sorted(actual_keys - expected_keys)}"
+    )
+    assert len(rows) == len(expected_keys), "Duplicate benchmark rows hide missing backend executions"
+
+    for row in rows:
+        key = (row["backend"], row["format"])
+        min_cosine, max_rel_l2 = accuracy_limits[key]
+        assert row.get("status", "ok") == "ok", f"Benchmark silently skipped or failed: {row}"
+        assert math.isfinite(row["median_us"]) and row["median_us"] > 0, f"Invalid timing: {row}"
+        assert math.isfinite(row["cosine"]) and row["cosine"] >= min_cosine, f"Low cosine: {row}"
+        assert math.isfinite(row["rel_l2"]) and row["rel_l2"] <= max_rel_l2, f"High relative L2: {row}"
+
+
 if __name__ == "__main__":
     print("=" * 72)
     print("KT-Kernel LUT-KV Attention Accuracy & Integration Test Suite")
     print("=" * 72)
     tests = [
+        test_benchmark_ignores_dtype,
+        test_attention_benchmark_all_backends,
         test_bulk_vs_incremental_exact_equivalence,
         test_shuffled_page_table_and_split_kv,
         test_all_io_dtypes_fp32_fp16_bf16,

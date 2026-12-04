@@ -1285,7 +1285,50 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def(py::init<KVCacheConfig>())
       .def("get_cache_total_len", &KVCache::get_cache_total_len)
       .def("update_cache_total_len",
-           [](KVCache& kvcache, int cache_total_len) { kvcache.update_cache_total_len(cache_total_len); });
+           [](KVCache& kvcache, int cache_total_len) { kvcache.update_cache_total_len(cache_total_len); })
+      .def(
+          "get_and_update_kvcache_fp16",
+          [](KVCache& kvcache, intptr_t k_ptr, intptr_t v_ptr, int layer_idx, intptr_t block_table_ptr,
+             int batch_size, int max_block_num, intptr_t cache_seqlens_ptr, int q_len, WorkerPool* backend) {
+            if (backend == nullptr) throw std::invalid_argument("KVCache.get_and_update_kvcache_fp16: backend is null");
+            if (k_ptr == 0 || v_ptr == 0 || block_table_ptr == 0 || cache_seqlens_ptr == 0)
+              throw std::invalid_argument("KVCache.get_and_update_kvcache_fp16: input pointer is null");
+            if (batch_size <= 0 || max_block_num <= 0 || q_len < 0 ||
+                q_len > max_block_num * kvcache.get_block_len())
+              throw std::invalid_argument("KVCache.get_and_update_kvcache_fp16: invalid batch/block/q_len");
+            kvcache.get_and_update_kvcache_fp16(reinterpret_cast<ggml_fp16_t*>(k_ptr),
+                                                reinterpret_cast<ggml_fp16_t*>(v_ptr), layer_idx,
+                                                reinterpret_cast<int*>(block_table_ptr), batch_size, max_block_num,
+                                                reinterpret_cast<int*>(cache_seqlens_ptr), q_len, backend);
+          },
+          py::arg("k_ptr"), py::arg("v_ptr"), py::arg("layer_idx"), py::arg("block_table_ptr"),
+          py::arg("batch_size"), py::arg("max_block_num"), py::arg("cache_seqlens_ptr"), py::arg("q_len"),
+          py::arg("backend"), py::call_guard<py::gil_scoped_release>())
+      .def(
+          "attn",
+          [](KVCache& kvcache, intptr_t q_ptr, intptr_t output_ptr, intptr_t attn_lse_ptr, int layer_idx,
+             int generate_token_idx, int q_len, int batch_size, int max_block_num, intptr_t block_table_ptr,
+             intptr_t cache_seqlens_ptr, int pick_block_num, int init_block_num, int local_block_num,
+             WorkerPool* backend) {
+            if (backend == nullptr) throw std::invalid_argument("KVCache.attn: backend is null");
+            if (q_ptr == 0 || output_ptr == 0 || attn_lse_ptr == 0 || block_table_ptr == 0 ||
+                cache_seqlens_ptr == 0)
+              throw std::invalid_argument("KVCache.attn: input pointer is null");
+            if (q_len != 1)
+              throw std::invalid_argument("KVCache.attn: only decode q_len=1 is supported by this binding");
+            if (batch_size <= 0 || max_block_num <= 0)
+              throw std::invalid_argument("KVCache.attn: invalid batch_size or max_block_num");
+            kvcache.attn(reinterpret_cast<const ggml_fp16_t*>(q_ptr), reinterpret_cast<ggml_fp16_t*>(output_ptr),
+                         reinterpret_cast<float*>(attn_lse_ptr), layer_idx, generate_token_idx, q_len, batch_size,
+                         max_block_num, reinterpret_cast<int*>(block_table_ptr),
+                         reinterpret_cast<int*>(cache_seqlens_ptr), pick_block_num, init_block_num, local_block_num,
+                         backend);
+          },
+          py::arg("q_ptr"), py::arg("output_ptr"), py::arg("attn_lse_ptr"), py::arg("layer_idx"),
+          py::arg("generate_token_idx"), py::arg("q_len"), py::arg("batch_size"), py::arg("max_block_num"),
+          py::arg("block_table_ptr"), py::arg("cache_seqlens_ptr"), py::arg("pick_block_num"),
+          py::arg("init_block_num"), py::arg("local_block_num"), py::arg("backend"),
+          py::call_guard<py::gil_scoped_release>());
 
   auto lut_kv_module = m.def_submodule("lut_kv");
   py::enum_<LUTKVDtype>(lut_kv_module, "LUTKVDtype")

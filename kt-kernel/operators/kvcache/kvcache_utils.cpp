@@ -89,13 +89,6 @@ KVCache::KVCache(KVCacheConfig config) {
     // TODO: Elegant implement
     k_cache_fp16_.resize(config_.layer_num);
     v_cache_fp16_.resize(config_.layer_num);
-    selected_blocks_num_history_.resize(config_.layer_num / config_.layer_step);
-    if (config_.retrieval_type == RetrievalType::LAYER) {
-      selected_blocks_history_.resize(config_.layer_num / config_.layer_step);
-    } else if (config_.retrieval_type == RetrievalType::KVHEAD) {
-      selected_blocks_history_kvhead_.resize(config_.layer_num / config_.layer_step);
-    } else if (config_.retrieval_type == RetrievalType::QHEAD) {
-    }
   } else if (config_.kv_type == ggml_type::GGML_TYPE_Q4_0) {
     k_cache_q4.resize(config.layer_num);
     v_cache_q4.resize(config.layer_num);
@@ -104,6 +97,12 @@ KVCache::KVCache(KVCacheConfig config) {
     v_cache_q8.resize(config.layer_num);
   } else {
     assert(false);
+  }
+  selected_blocks_num_history_.resize(config_.layer_num / config_.layer_step);
+  if (config_.retrieval_type == RetrievalType::LAYER) {
+    selected_blocks_history_.resize(config_.layer_num / config_.layer_step);
+  } else if (config_.retrieval_type == RetrievalType::KVHEAD) {
+    selected_blocks_history_kvhead_.resize(config_.layer_num / config_.layer_step);
   }
   anchor_.resize(config.layer_num * config.max_block_num * config.anchor_num * config.q_head_num * config.head_dim);
   importance_.resize(config.layer_num);
