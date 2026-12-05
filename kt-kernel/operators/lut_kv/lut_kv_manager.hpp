@@ -1,10 +1,14 @@
 #ifndef CPUINFER_OPERATOR_LUT_KV_MANAGER_HPP
 #define CPUINFER_OPERATOR_LUT_KV_MANAGER_HPP
 
+#include <numa.h>
+#include <sched.h>
+
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "lut_kv_config.hpp"
@@ -36,10 +40,13 @@ class TP_LUT_KV {
     if (tp_count <= 0) {
       throw std::invalid_argument("TP_LUT_KV: WorkerPool subpool_count must be positive");
     }
+    subpool0_numa_ = config.pool->config.subpool_numa_map.empty() ? 0 : config.pool->config.subpool_numa_map[0];
+    single_numa_host_ = (numa_available() < 0) || (numa_max_node() <= 0 && subpool0_numa_ == 0);
 
     tps.resize((size_t)tp_count);
-    // Construct each shard inside its NUMA worker thread so page pools are 100% NUMA first-touch local.
-    config.pool->dispense_backend()->do_numa_job(
+    // Construct each shard on its target NUMA node for first-touch local pages, while avoiding
+    // redundant NumaJobDistributor handoff when single-shard execution is already NUMA-local.
+    dispatch_tp_shards(
         [this](int tp_idx) { tps[(size_t)tp_idx] = std::make_unique<LUT_KV_TP>(config, tp_idx, tp_count); });
   }
 
@@ -101,7 +108,7 @@ class TP_LUT_KV {
     if (k_calib == nullptr || n_tokens <= 0) {
       throw std::invalid_argument("TP_LUT_KV::calibrate_layer: k_calib must be non-null and n_tokens > 0");
     }
-    config.pool->dispense_backend()->do_numa_job(
+    dispatch_tp_shards(
         [this, layer_idx, k_calib, n_tokens, dtype](int tp_idx) {
           tps[(size_t)tp_idx]->calibrate_layer(layer_idx, k_calib, n_tokens, dtype);
         });
@@ -146,7 +153,7 @@ class TP_LUT_KV {
     if (kv_len_before < 0) {
       throw std::invalid_argument("TP_LUT_KV::append_kv: kv_len_before must be >= 0");
     }
-    config.pool->dispense_backend()->do_numa_job(
+    dispatch_tp_shards(
         [this, layer_idx, k_in, v_in, q_len, page_table, kv_len_before, dtype](int tp_idx) {
           tps[(size_t)tp_idx]->append_kv(layer_idx, k_in, v_in, q_len, page_table, kv_len_before, dtype);
         });
@@ -165,7 +172,7 @@ class TP_LUT_KV {
     if (q_in == nullptr || out == nullptr) {
       throw std::invalid_argument("TP_LUT_KV::forward: q_in and out must be non-null");
     }
-    config.pool->dispense_backend()->do_numa_job(
+    dispatch_tp_shards(
         [this, layer_idx, q_in, out, attn_lse, q_len, page_table, kv_len, scale, blasst_a, dtype](int tp_idx) {
           tps[(size_t)tp_idx]->forward(layer_idx, q_in, out, attn_lse, q_len, page_table, kv_len, scale, blasst_a,
                                        dtype);
@@ -190,7 +197,7 @@ class TP_LUT_KV {
     if (kv_len_before < 0) {
       throw std::invalid_argument("TP_LUT_KV::append_and_forward: kv_len_before must be >= 0");
     }
-    config.pool->dispense_backend()->do_numa_job(
+    dispatch_tp_shards(
         [this, layer_idx, q_in, k_in, v_in, out, attn_lse, q_len, page_table, kv_len_before, scale, blasst_a,
          dtype](int tp_idx) {
           tps[(size_t)tp_idx]->append_and_forward(layer_idx, q_in, k_in, v_in, out, attn_lse, q_len, page_table,
@@ -208,6 +215,22 @@ class TP_LUT_KV {
   }
 
  private:
+  bool can_run_single_shard_inline() const {
+    if (tp_count != 1) return false;
+    if (single_numa_host_) return true;
+    int cpu = sched_getcpu();
+    return cpu >= 0 && numa_node_of_cpu(cpu) == subpool0_numa_;
+  }
+
+  template <typename Fn>
+  void dispatch_tp_shards(Fn&& fn) {
+    if (can_run_single_shard_inline()) {
+      fn(0);
+    } else {
+      config.pool->dispense_backend()->do_numa_job(std::forward<Fn>(fn));
+    }
+  }
+
   void validate_layer(int layer_idx) const {
     if (layer_idx < 0 || layer_idx >= config.layer_num) {
       throw std::out_of_range("TP_LUT_KV: layer_idx out of range (" + std::to_string(layer_idx) + ")");
@@ -216,6 +239,8 @@ class TP_LUT_KV {
 
   LUTKVConfig config;
   int tp_count = 1;
+  int subpool0_numa_ = 0;
+  bool single_numa_host_ = false;
   std::vector<std::unique_ptr<LUT_KV_TP>> tps;
 };
 

@@ -165,8 +165,13 @@ void InNumaPool::set_restricted_worker_count(int count) { restricted_worker_coun
 
 void InNumaPool::wait() {
   for (int i = 1; i < worker_count; i++) {
+    uint32_t wait_iters = 0;
     while (thread_state_[i].status.load(std::memory_order_acquire) == ThreadStatus::WORKING) {
-      cpu_relax();
+      if (++wait_iters <= 256u) {
+        cpu_relax();
+      } else {
+        std::this_thread::yield();
+      }
     }
   }
 
@@ -271,16 +276,18 @@ void InNumaPool::worker_thread(int thread_id, int numa_id) {
   const int64_t spin_us = get_worker_spin_us();
   auto start = std::chrono::high_resolution_clock::now();
   uint32_t spin_iters = 0;
+  bool has_worked = false;
   WorkerPool::thread_local_id = thread_id;  // 设置线程本地变量
   auto& s = thread_state_[thread_id];
   while (true) {
     ThreadStatus status = s.status.load(std::memory_order_acquire);
     if (status == ThreadStatus::WORKING) {
       process_tasks(thread_id);
+      has_worked = true;
       spin_iters = 0;
       start = std::chrono::high_resolution_clock::now();
     } else if (status == ThreadStatus::WAITING) {
-      bool should_sleep = (spin_us == 0);
+      bool should_sleep = (spin_us == 0 || !has_worked);
       if (!should_sleep) {
         cpu_relax();
         if ((++spin_iters & 63u) == 0) {
@@ -455,8 +462,13 @@ void NumaJobDistributor::do_numa_job(std::function<void(int)> compute_func) {
     }
   }
   for (int i = 0; i < numa_count; i++) {
+    uint32_t wait_iters = 0;
     while (status[i]->load(std::memory_order_acquire) == ThreadStatus::WORKING) {
-      cpu_relax();
+      if (++wait_iters <= 256u) {
+        cpu_relax();
+      } else {
+        std::this_thread::yield();
+      }
     }
   }
 }
@@ -466,6 +478,7 @@ void NumaJobDistributor::worker_thread(int subpool_idx) {
   const int64_t spin_us = get_worker_spin_us();
   auto start = std::chrono::high_resolution_clock::now();
   uint32_t spin_iters = 0;
+  bool has_worked = false;
   set_memory_to_numa(this->numa_ids[subpool_idx]);
   status[subpool_idx] =
       std::move(std::unique_ptr<std::atomic<ThreadStatus>>(new std::atomic<ThreadStatus>(ThreadStatus::WAITING)));
@@ -476,10 +489,11 @@ void NumaJobDistributor::worker_thread(int subpool_idx) {
     if (stat == ThreadStatus::WORKING) {
       compute_func(subpool_idx);
       status[subpool_idx]->store(ThreadStatus::WAITING, std::memory_order_release);
+      has_worked = true;
       spin_iters = 0;
       start = std::chrono::high_resolution_clock::now();
     } else if (stat == ThreadStatus::WAITING) {
-      bool should_sleep = (spin_us == 0);
+      bool should_sleep = (spin_us == 0 || !has_worked);
       if (!should_sleep) {
         cpu_relax();
         if ((++spin_iters & 63u) == 0) {
