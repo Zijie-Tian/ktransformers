@@ -105,6 +105,11 @@ def build_realistic_layer_kv(kv_len: int, q_head_num: int, kv_head_num: int, q_l
     return q.to(dtype).contiguous(), k.to(dtype).contiguous(), v.to(dtype).contiguous()
 
 
+def lut_page_count(length):
+    page_size = kt_kernel_ext.lut_kv.LUTKVConfig().page_size
+    return (length + page_size - 1) // page_size
+
+
 def choose_cold_layers(kv_head_num: int, kv_len: int, target_bytes: int = 160 * 1024 * 1024):
     """Choose enough layers so total compressed KV pool exceeds 2x dual-socket L3 (72 MiB)."""
     per_layer = kv_head_num * (kv_len // 64) * (2560 + 4352)
@@ -126,7 +131,7 @@ def bench_decode_case(
 ):
     td = torch.bfloat16
     kt_dt = kt_kernel_ext.lut_kv.LUTKVDtype.BF16
-    max_pages = (kv_len + 63) // 64
+    max_pages = lut_page_count(kv_len)
     scale = 1.0 / math.sqrt(128.0)
 
     cfg = kt_kernel_ext.lut_kv.LUTKVConfig(layer_num, q_head_num, kv_head_num, max_pages, 4, blasst_a, enable_split_kv, cpuinfer.backend_)
@@ -181,7 +186,7 @@ def bench_prefill_case(
 ):
     td = torch.bfloat16
     kt_dt = kt_kernel_ext.lut_kv.LUTKVDtype.BF16
-    max_pages = (kv_len + 63) // 64
+    max_pages = lut_page_count(kv_len)
     scale = 1.0 / math.sqrt(128.0)
 
     cfg = kt_kernel_ext.lut_kv.LUTKVConfig(layer_num, q_head_num, kv_head_num, max_pages, 4, blasst_a, 1, cpuinfer.backend_)
@@ -222,7 +227,7 @@ def bench_prefill_case(
 def bench_pack_case(cpuinfer, q_head_num: int, kv_head_num: int, kv_len: int, warmup: int = 3, iters: int = 15):
     td = torch.bfloat16
     kt_dt = kt_kernel_ext.lut_kv.LUTKVDtype.BF16
-    max_pages = (kv_len + 63) // 64 + 1
+    max_pages = max(lut_page_count(kv_len), 1)
     cfg = kt_kernel_ext.lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, max_pages, 4, 0.0, 1, cpuinfer.backend_)
     op = kt_kernel_ext.lut_kv.TP_LUT_KV(cfg)
     page_table = torch.arange(max_pages, dtype=torch.int32).contiguous()
@@ -441,7 +446,7 @@ def prepare_decode(backend, fmt, q, k, v, cpuinfer, threads):
 
     if backend == "lut-kv":
         ext = kt_kernel_ext.lut_kv
-        pages = (length + 63) // 64
+        pages = lut_page_count(length)
         alpha = 0.0 if fmt == "exact" else 1.0
         config = ext.LUTKVConfig(1, q_heads, kv_heads, pages, 4, alpha, 1, cpuinfer.backend_)
         cache = ext.TP_LUT_KV(config)

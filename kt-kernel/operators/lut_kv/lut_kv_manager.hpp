@@ -2,6 +2,7 @@
 #define CPUINFER_OPERATOR_LUT_KV_MANAGER_HPP
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -22,8 +23,11 @@ class TP_LUT_KV {
     if (config.head_dim != LUT_KV_D_HEAD) {
       throw std::invalid_argument("TP_LUT_KV: head_dim must be 128");
     }
-    if (config.page_size != LUT_KV_PAGE_TOKENS) {
-      throw std::invalid_argument("TP_LUT_KV: page_size must be 64");
+    if (config.page_size != kt_lut_kv::kPageTokens) {
+      throw std::invalid_argument("TP_LUT_KV: page_size must be 128");
+    }
+    if (config.max_pages > std::numeric_limits<int32_t>::max() / kt_lut_kv::kSubpagesPerPage) {
+      throw std::out_of_range("TP_LUT_KV: physical subpage index exceeds int32");
     }
     if (config.q_head_num % config.kv_head_num != 0) {
       throw std::invalid_argument("TP_LUT_KV: q_head_num must be divisible by kv_head_num");
@@ -143,9 +147,8 @@ class TP_LUT_KV {
     if (k_in == nullptr || v_in == nullptr) {
       throw std::invalid_argument("TP_LUT_KV::append_kv: k_in and v_in must be non-null");
     }
-    if (kv_len_before < 0) {
-      throw std::invalid_argument("TP_LUT_KV::append_kv: kv_len_before must be >= 0");
-    }
+    const int length = checked_append_length(layer_idx, kv_len_before, q_len);
+    page_table = checked_page_table(page_table, kv_len_before, length);
     config.pool->dispense_backend()->do_numa_job(
         [this, layer_idx, k_in, v_in, q_len, page_table, kv_len_before, dtype](int tp_idx) {
           tps[(size_t)tp_idx]->append_kv(layer_idx, k_in, v_in, q_len, page_table, kv_len_before, dtype);
@@ -165,6 +168,12 @@ class TP_LUT_KV {
     if (q_in == nullptr || out == nullptr) {
       throw std::invalid_argument("TP_LUT_KV::forward: q_in and out must be non-null");
     }
+    const int cached = get_layer_kv_len(layer_idx);
+    if (kv_len > cached ||
+        (kv_len % LUT_KV_PAGE_TOKENS && kv_len / LUT_KV_PAGE_TOKENS != cached / LUT_KV_PAGE_TOKENS)) {
+      throw std::invalid_argument("TP_LUT_KV::forward: requested prefix exceeds or has no matching raw tail in cache");
+    }
+    page_table = checked_page_table(page_table, 0, kv_len);
     config.pool->dispense_backend()->do_numa_job(
         [this, layer_idx, q_in, out, attn_lse, q_len, page_table, kv_len, scale, blasst_a, dtype](int tp_idx) {
           tps[(size_t)tp_idx]->forward(layer_idx, q_in, out, attn_lse, q_len, page_table, kv_len, scale, blasst_a,
@@ -187,9 +196,8 @@ class TP_LUT_KV {
     if (q_in == nullptr || k_in == nullptr || v_in == nullptr || out == nullptr) {
       throw std::invalid_argument("TP_LUT_KV::append_and_forward: q_in, k_in, v_in, and out must be non-null");
     }
-    if (kv_len_before < 0) {
-      throw std::invalid_argument("TP_LUT_KV::append_and_forward: kv_len_before must be >= 0");
-    }
+    const int length = checked_append_length(layer_idx, kv_len_before, q_len);
+    page_table = checked_page_table(page_table, 0, length);
     config.pool->dispense_backend()->do_numa_job(
         [this, layer_idx, q_in, k_in, v_in, out, attn_lse, q_len, page_table, kv_len_before, scale, blasst_a,
          dtype](int tp_idx) {
@@ -208,6 +216,34 @@ class TP_LUT_KV {
   }
 
  private:
+  int checked_append_length(int layer_idx, int before, int count) const {
+    if (before < 0 || (before != 0 && before != get_layer_kv_len(layer_idx))) {
+      throw std::invalid_argument("TP_LUT_KV: append must start at the current cache length or restart at zero");
+    }
+    const int64_t length = (int64_t)before + count;
+    if (length > std::numeric_limits<int>::max() || length > (int64_t)config.max_pages * config.page_size) {
+      throw std::out_of_range("TP_LUT_KV: requested length exceeds cache capacity");
+    }
+    return (int)length;
+  }
+
+  // Validate caller-owned entries before dispatch, including a partially
+  // filled logical page. This way an invalid later page cannot leave an
+  // earlier subpage sealed. Null means identity to every kernel.
+  const int32_t* checked_page_table(const int32_t* table, int begin, int end) const {
+    if (table == nullptr) return nullptr;
+    bool identity = true;
+    const int last = (end - 1) / config.page_size;
+    for (int p = begin / config.page_size; p <= last; ++p) {
+      const int phys = table[p];
+      if (phys < 0 || phys >= config.max_pages) {
+        throw std::out_of_range("TP_LUT_KV: physical 128-token page index out of bounds");
+      }
+      identity &= phys == p;
+    }
+    return identity ? nullptr : table;
+  }
+
   void validate_layer(int layer_idx) const {
     if (layer_idx < 0 || layer_idx >= config.layer_num) {
       throw std::out_of_range("TP_LUT_KV: layer_idx out of range (" + std::to_string(layer_idx) + ")");

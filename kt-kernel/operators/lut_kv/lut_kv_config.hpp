@@ -12,16 +12,21 @@ enum class LUTKVDtype : int {
   BF16 = 2,
 };
 
+namespace kt_lut_kv {
+constexpr int kSubpagesPerPage = 2;
+constexpr int kPageTokens = kSubpagesPerPage * LUT_KV_PAGE_TOKENS;
+}  // namespace kt_lut_kv
+
 struct LUTKVConfig {
   int layer_num = 1;
   int q_head_num = 32;
   int kv_head_num = 8;
   int head_dim = LUT_KV_D_HEAD;        // Fixed 128
-  int page_size = LUT_KV_PAGE_TOKENS;  // Fixed 64
+  int page_size = kt_lut_kv::kPageTokens;  // 128 tokens, stored in two independently sealed 64-token subpages
   int max_pages = 256;                 // Physical pages per KV head per layer
   int sink_tokens = LUT_KV_DEFAULT_SINK;
   float blasst_a = LUT_KV_BLASST_DISABLED;
-  int enable_split_kv = 1;  // Adaptive Page-0 Seeded Split-KV when local_hq doesn't divide subpool threads
+  int enable_split_kv = 1;  // Page-parallel decode; zero selects head-only decode
   WorkerPool* pool = nullptr;
 
   LUTKVConfig() = default;
@@ -32,7 +37,7 @@ struct LUTKVConfig {
         q_head_num(q_head_num_),
         kv_head_num(kv_head_num_),
         head_dim(LUT_KV_D_HEAD),
-        page_size(LUT_KV_PAGE_TOKENS),
+        page_size(kt_lut_kv::kPageTokens),
         max_pages(max_pages_),
         sink_tokens(sink_tokens_),
         blasst_a(blasst_a_),

@@ -259,6 +259,20 @@ void lut_kv_prepare_q(const lut_kv_calib_t * LUT_KV_RESTRICT calib,
 /* Initialize an empty partial accumulator (`row_max = -INFINITY`, `denominator = 0`, `acc = 0`). */
 void lut_kv_partial_init(lut_kv_partial_t * LUT_KV_RESTRICT part);
 
+/* Two phases of the sealed-page kernel. The caller owns 64 scores and provides
+ * 0..LUT_KV_MAX_SINK sink rows on logical subblock zero only. Scores include
+ * this override. The returned maximum can be used for a causal prefix scan.
+ * Accumulate uses the same group quantization, skip decisions and counters as
+ * the fused page kernel, starting from the incoming part->row_max. */
+float lut_kv_score_page64(const lut_k_page64_t *kp, const float *sink, int n_sink,
+                          const lut_kv_prepared_q_t *pq, float scores[64]);
+void lut_kv_accumulate_scores64(const lut_v_page64_t *vp, const float scores[64], float tau_log2,
+                                lut_kv_partial_t *part, lut_kv_profile_t *prof);
+
+/* Merge disjoint unnormalized partials into an initialized, non-aliasing result. */
+void lut_kv_partial_merge(const lut_kv_partial_t *LUT_KV_RESTRICT parts, int n_parts,
+                          lut_kv_partial_t *LUT_KV_RESTRICT result);
+
 /* Accumulate full 64-token pages `[p_start, p_end)` indexed via `page_table` (identity if NULL)
  * into `parts[0..n_q-1]` for `n_q` prepared queries (`pq_arr[0..n_q-1]`).
  *   - Logical page `p == 0` overrides `[0..k_sink_len)` scores with `k_sink` if `k_sink != NULL`.

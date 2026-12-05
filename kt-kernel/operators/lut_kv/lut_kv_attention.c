@@ -2048,6 +2048,76 @@ void lut_kv_partial_init(lut_kv_partial_t * restrict part) {
     part->denominator = 0.0f;
 }
 
+static void score_sealed_scalar(const lut_k_page64_t *kp, const float *k_sink, int k_sink_len,
+                                const lut_kv_prepared_q_t *pq, float scores[64]) {
+    memset(scores, 0, 64 * sizeof(float));
+
+    for (int b = 0; b < 4; ++b) {
+        float ls = pq->lut_scale_log2[b];
+        for (int t = 0; t < 64; ++t) {
+            int slot = k_tok_byte_slot(t);
+            int sum_u = 0;
+            for (int sg = 0; sg < 8; ++sg) {
+                uint8_t pk = kp->codes[b][sg][slot];
+                uint8_t u0 = pq->lut_u8[b][sg][pk & 0x0Fu];
+                uint8_t u1 = pq->lut_u8[b][sg][(pk >> 4) & 0x0Fu];
+                sum_u += (int)u0 + 2 * (int)u1;
+            }
+            float hs = fp16_bits_to_fp32(kp->half_scales[b][t]);
+            scores[t] = accumulate_k_score(scores[t], sum_u - 1008, hs * ls);
+        }
+    }
+    if (k_sink_len > 0) {
+        for (int t = 0; t < k_sink_len; ++t) {
+            const float *kr = k_sink + (size_t)t * LUT_KV_D_HEAD;
+            float dot = 0.0f;
+            for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq->q_perm[j] * kr[j];
+            scores[t] = dot;
+        }
+    }
+}
+
+static void consume_sealed_scalar(const lut_v_page64_t *vp, const float scores[64], float tau_log2,
+                                  lut_kv_partial_t *part, lut_kv_profile_t *prof) {
+    float row_max = part->row_max, denominator = part->denominator;
+    float *acc_out = part->acc;
+    float p_sub0 = -INFINITY, p_sub1 = -INFINITY;
+    for (int t = 0; t < 32; ++t) if (scores[t] > p_sub0) p_sub0 = scores[t];
+    for (int t = 0; t < 32; ++t) if (scores[32 + t] > p_sub1) p_sub1 = scores[32 + t];
+    float page_max = p_sub0 > p_sub1 ? p_sub0 : p_sub1;
+
+    if (prof) prof->pages_total++;
+    if (row_max > -INFINITY && (page_max - row_max) < tau_log2) {
+        if (prof) {
+            prof->pages_skipped++;
+            prof->groups_total   += 2u;
+            prof->groups_skipped += 2u;
+        }
+        return;
+    }
+
+    float p_sub_arr[2] = {p_sub0, p_sub1};
+    for (int sub = 0; sub < 2; ++sub) {
+        float p_sub = p_sub_arr[sub];
+        if (prof) prof->groups_total++;
+        if (!(row_max > -INFINITY)) {
+            row_max = p_sub;
+        } else if (p_sub > row_max) {
+            float alpha = exp2f(row_max - p_sub);
+            denominator *= alpha;
+            for (int j = 0; j < LUT_KV_D_HEAD; ++j) acc_out[j] *= alpha;
+            row_max = p_sub;
+        } else if ((p_sub - row_max) < tau_log2) {
+            if (prof) prof->groups_skipped++;
+            continue;
+        }
+        eval_sub32_softp_pv_scalar(scores + sub * 32, 32, p_sub, row_max,
+                                   vp, sub, &denominator, acc_out);
+    }
+    part->row_max = row_max;
+    part->denominator = denominator;
+}
+
 static void decode_query_paged_full_scalar(const lut_k_page64_t * restrict k_pool,
                                            const lut_v_page64_t * restrict v_pool,
                                            const int32_t * restrict page_table,
@@ -2059,81 +2129,197 @@ static void decode_query_paged_full_scalar(const lut_k_page64_t * restrict k_poo
                                            float tau_log2,
                                            lut_kv_partial_t * restrict part,
                                            lut_kv_profile_t * restrict prof) {
-    float row_max     = part->row_max;
-    float denominator = part->denominator;
-    float *acc_out    = part->acc;
-
     for (int p = p_start; p < p_end; ++p) {
-        int phys_p = page_table ? (int)page_table[p] : p;
-        const lut_k_page64_t *kp = &k_pool[phys_p];
+        int phys = page_table ? page_table[p] : p;
         float scores[64];
-        memset(scores, 0, sizeof(scores));
-
-        for (int b = 0; b < 4; ++b) {
-            float ls = pq->lut_scale_log2[b];
-            for (int t = 0; t < 64; ++t) {
-                int slot = k_tok_byte_slot(t);
-                int sum_u = 0;
-                for (int sg = 0; sg < 8; ++sg) {
-                    uint8_t pk = kp->codes[b][sg][slot];
-                    uint8_t u0 = pq->lut_u8[b][sg][pk & 0x0Fu];
-                    uint8_t u1 = pq->lut_u8[b][sg][(pk >> 4) & 0x0Fu];
-                    sum_u += (int)u0 + 2 * (int)u1;
-                }
-                float hs = fp16_bits_to_fp32(kp->half_scales[b][t]);
-                scores[t] = accumulate_k_score(scores[t], sum_u - 1008, hs * ls);
-            }
-        }
-        if (p == 0 && k_sink && k_sink_len > 0) {
-            for (int t = 0; t < k_sink_len; ++t) {
-                const float *kr = k_sink + (size_t)t * LUT_KV_D_HEAD;
-                float dot = 0.0f;
-                for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq->q_perm[j] * kr[j];
-                scores[t] = dot;
-            }
-        }
-
-        float p_sub0 = -INFINITY, p_sub1 = -INFINITY;
-        for (int t = 0; t < 32; ++t) if (scores[t] > p_sub0) p_sub0 = scores[t];
-        for (int t = 0; t < 32; ++t) if (scores[32 + t] > p_sub1) p_sub1 = scores[32 + t];
-        float page_max = p_sub0 > p_sub1 ? p_sub0 : p_sub1;
-
-        if (prof) prof->pages_total++;
-        if (row_max > -INFINITY && (page_max - row_max) < tau_log2) {
-            if (prof) {
-                prof->pages_skipped++;
-                prof->groups_total   += 2u;
-                prof->groups_skipped += 2u;
-            }
-            continue;
-        }
-
-        const lut_v_page64_t *vp = &v_pool[phys_p];
-        float p_sub_arr[2] = {p_sub0, p_sub1};
-        for (int sub = 0; sub < 2; ++sub) {
-            float p_sub = p_sub_arr[sub];
-            if (prof) prof->groups_total++;
-            if (!(row_max > -INFINITY)) {
-                row_max = p_sub;
-            } else if (p_sub > row_max) {
-                float alpha = exp2f(row_max - p_sub);
-                denominator *= alpha;
-                for (int j = 0; j < LUT_KV_D_HEAD; ++j) acc_out[j] *= alpha;
-                row_max = p_sub;
-            } else if ((p_sub - row_max) < tau_log2) {
-                if (prof) prof->groups_skipped++;
-                continue;
-            }
-            eval_sub32_softp_pv_scalar(scores + sub * 32, 32, p_sub, row_max,
-                                       vp, sub, &denominator, acc_out);
-        }
+        score_sealed_scalar(k_pool + phys, k_sink, p == 0 && k_sink ? k_sink_len : 0, pq, scores);
+        consume_sealed_scalar(v_pool + phys, scores, tau_log2, part, prof);
     }
-
-    part->row_max     = row_max;
-    part->denominator = denominator;
 }
 
 #if LUT_KV_AVX512_BUILD
+
+LUT_KV_ALWAYS_INLINE void score_sealed_avx512(const lut_k_page64_t *kp, const float *k_sink,
+                                               int k_sink_len, const prepared_q_t *pq, __m512 s_vec[4]) {
+    score_k_page64_avx512(pq, kp,
+                          &s_vec[0], &s_vec[1], &s_vec[2], &s_vec[3]);
+
+    if (__builtin_expect(k_sink_len > 0, 0)) {
+        float s0_buf[16] __attribute__((aligned(64)));
+        _mm512_store_ps(s0_buf, s_vec[0]);
+        __m512 q0 = _mm512_load_ps(pq->q_perm +   0), q1 = _mm512_load_ps(pq->q_perm +  16);
+        __m512 q2 = _mm512_load_ps(pq->q_perm +  32), q3 = _mm512_load_ps(pq->q_perm +  48);
+        __m512 q4 = _mm512_load_ps(pq->q_perm +  64), q5 = _mm512_load_ps(pq->q_perm +  80);
+        __m512 q6 = _mm512_load_ps(pq->q_perm +  96), q7 = _mm512_load_ps(pq->q_perm + 112);
+        for (int t = 0; t < k_sink_len; ++t) {
+            const float *kr = k_sink + (size_t)t * LUT_KV_D_HEAD;
+            __m512 a0 = _mm512_mul_ps(q0, _mm512_load_ps(kr +   0));
+            __m512 a1 = _mm512_mul_ps(q1, _mm512_load_ps(kr +  16));
+            __m512 a2 = _mm512_mul_ps(q2, _mm512_load_ps(kr +  32));
+            __m512 a3 = _mm512_mul_ps(q3, _mm512_load_ps(kr +  48));
+            a0 = _mm512_fmadd_ps(q4, _mm512_load_ps(kr +  64), a0);
+            a1 = _mm512_fmadd_ps(q5, _mm512_load_ps(kr +  80), a1);
+            a2 = _mm512_fmadd_ps(q6, _mm512_load_ps(kr +  96), a2);
+            a3 = _mm512_fmadd_ps(q7, _mm512_load_ps(kr + 112), a3);
+            s0_buf[t] = _mm512_reduce_add_ps(
+                _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
+        }
+        s_vec[0] = _mm512_load_ps(s0_buf);
+    }
+}
+
+LUT_KV_ALWAYS_INLINE void consume_scores_avx512(const lut_v_page64_t *vp, const __m512 s_vec[4],
+                                                 float tau_log2, __m512 f[8], float *running_max,
+                                                 float *running_den, lut_kv_profile_t *prof) {
+    const __m512i lut_lo   = _mm512_load_si512(g_exp2_mxfp4_lut + 0);
+    const __m512i lut_hi   = _mm512_load_si512(g_exp2_mxfp4_lut + 64);
+    const __m512i v_s8_lut = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)k_lut_s8_twice));
+    const __m512i v_0f     = _mm512_set1_epi8(0x0F);
+
+    float row_max = *running_max, denominator = *running_den;
+    float p_sub_arr[2];
+    p_sub_arr[0] = hmax_ps_512(_mm512_max_ps(s_vec[0], s_vec[1]));
+    p_sub_arr[1] = hmax_ps_512(_mm512_max_ps(s_vec[2], s_vec[3]));
+    float page_max = p_sub_arr[0] > p_sub_arr[1] ? p_sub_arr[0] : p_sub_arr[1];
+
+    if (__builtin_expect(prof != NULL, 0)) prof->pages_total++;
+    if (row_max > -INFINITY && (page_max - row_max) < tau_log2) {
+        if (__builtin_expect(prof != NULL, 0)) {
+            prof->pages_skipped++;
+            prof->groups_total   += 2u;
+            prof->groups_skipped += 2u;
+        }
+        return;
+    }
+
+    for (int sub = 0; sub < 2; ++sub) {
+        float p_sub = p_sub_arr[sub];
+        if (__builtin_expect(prof != NULL, 0)) prof->groups_total++;
+
+        if (__builtin_expect(!(row_max > -INFINITY), 0)) {
+            row_max = p_sub;
+        } else if (__builtin_expect(p_sub > row_max, 0)) {
+            float alpha = exp2f(row_max - p_sub);
+            denominator *= alpha;
+            __m512 valpha = _mm512_set1_ps(alpha);
+            f[0] = _mm512_mul_ps(f[0], valpha); f[1] = _mm512_mul_ps(f[1], valpha);
+            f[2] = _mm512_mul_ps(f[2], valpha); f[3] = _mm512_mul_ps(f[3], valpha);
+            f[4] = _mm512_mul_ps(f[4], valpha); f[5] = _mm512_mul_ps(f[5], valpha);
+            f[6] = _mm512_mul_ps(f[6], valpha); f[7] = _mm512_mul_ps(f[7], valpha);
+            row_max = p_sub;
+        } else if ((p_sub - row_max) < tau_log2) {
+            if (__builtin_expect(prof != NULL, 0)) prof->groups_skipped++;
+            continue;
+        }
+
+        const __mmask16 m_lo = 0xFFFFu, m_hi = 0xFFFFu;
+        __m512 v_rmax = _mm512_set1_ps(row_max);
+        __m512 u_lo   = _mm512_sub_ps(s_vec[2 * sub + 0], v_rmax);
+        __m512 u_hi   = _mm512_sub_ps(s_vec[2 * sub + 1], v_rmax);
+
+        float fl_p = _mm_cvtss_f32(
+            _mm_round_ss(_mm_setzero_ps(), _mm_set_ss(p_sub - row_max),
+                         _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC)) - 2.0f;
+        if (fl_p < -127.0f) fl_p = -127.0f;
+        else if (fl_p > 127.0f) fl_p = 127.0f;
+
+        int sum_p2 = encode_32_denom_sum_avx512(u_lo, u_hi, fl_p, m_lo, m_hi, lut_lo, lut_hi);
+        if (sum_p2 == 0) continue;
+        denominator += _mm_cvtss_f32(
+            _mm_scalef_ss(_mm_set_ss((float)sum_p2), _mm_set_ss(fl_p - 1.0f)));
+
+        {
+            __m512 ut0_lo, ut0_hi, ut1_lo, ut1_hi;
+            __mmask16 nz0_lo, nz0_hi, nz1_lo, nz1_hi;
+            float pt0, pt1;
+            fuse_v_exp32_avx512(u_lo, u_hi, vp->exp[sub][0], m_lo, m_hi,
+                                &ut0_lo, &ut0_hi, &nz0_lo, &nz0_hi, &pt0);
+            fuse_v_exp32_avx512(u_lo, u_hi, vp->exp[sub][1], m_lo, m_hi,
+                                &ut1_lo, &ut1_hi, &nz1_lo, &nz1_hi, &pt1);
+
+            __m128 v_et = _mm_sub_ps(
+                _mm_round_ps(_mm_setr_ps(pt0, pt1, 0.0f, 0.0f), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC),
+                _mm_set1_ps(2.0f));
+            v_et = _mm_max_ps(_mm_set1_ps(-127.0f), _mm_min_ps(_mm_set1_ps(127.0f), v_et));
+            float et0 = _mm_cvtss_f32(v_et);
+            float et1 = _mm_cvtss_f32(_mm_movehdup_ps(v_et));
+
+            uint8_t pv64[64] __attribute__((aligned(64)));
+            int sum0 = 0, sum1 = 0;
+            encode_64_mxfp4_weights_avx512(
+                ut0_lo, ut0_hi, et0, nz0_lo, nz0_hi,
+                ut1_lo, ut1_hi, et1, nz1_lo, nz1_hi,
+                lut_lo, lut_hi, pv64, &sum0, &sum1);
+
+            if (sum0 > 0 && pt0 > -1e20f) {
+                float sc0 = _mm_cvtss_f32(_mm_scalef_ss(_mm_set_ss(1.0f), _mm_set_ss(et0 - 2.0f)));
+                vnni_pv_pair32_avx512(&f[0], &f[1], (const uint32_t *)(pv64 +  0),
+                                      vp->qs[sub][0], vp->qs[sub][1], sc0, v_s8_lut, v_0f);
+            }
+            if (sum1 > 0 && pt1 > -1e20f) {
+                float sc1 = _mm_cvtss_f32(_mm_scalef_ss(_mm_set_ss(1.0f), _mm_set_ss(et1 - 2.0f)));
+                vnni_pv_pair32_avx512(&f[2], &f[3], (const uint32_t *)(pv64 + 32),
+                                      vp->qs[sub][2], vp->qs[sub][3], sc1, v_s8_lut, v_0f);
+            }
+        }
+        {
+            __m512 ut2_lo, ut2_hi, ut3_lo, ut3_hi;
+            __mmask16 nz2_lo, nz2_hi, nz3_lo, nz3_hi;
+            float pt2, pt3;
+            fuse_v_exp32_avx512(u_lo, u_hi, vp->exp[sub][2], m_lo, m_hi,
+                                &ut2_lo, &ut2_hi, &nz2_lo, &nz2_hi, &pt2);
+            fuse_v_exp32_avx512(u_lo, u_hi, vp->exp[sub][3], m_lo, m_hi,
+                                &ut3_lo, &ut3_hi, &nz3_lo, &nz3_hi, &pt3);
+
+            __m128 v_et = _mm_sub_ps(
+                _mm_round_ps(_mm_setr_ps(pt2, pt3, 0.0f, 0.0f), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC),
+                _mm_set1_ps(2.0f));
+            v_et = _mm_max_ps(_mm_set1_ps(-127.0f), _mm_min_ps(_mm_set1_ps(127.0f), v_et));
+            float et2 = _mm_cvtss_f32(v_et);
+            float et3 = _mm_cvtss_f32(_mm_movehdup_ps(v_et));
+
+            uint8_t pv64[64] __attribute__((aligned(64)));
+            int sum2 = 0, sum3 = 0;
+            encode_64_mxfp4_weights_avx512(
+                ut2_lo, ut2_hi, et2, nz2_lo, nz2_hi,
+                ut3_lo, ut3_hi, et3, nz3_lo, nz3_hi,
+                lut_lo, lut_hi, pv64, &sum2, &sum3);
+
+            if (sum2 > 0 && pt2 > -1e20f) {
+                float sc2 = _mm_cvtss_f32(_mm_scalef_ss(_mm_set_ss(1.0f), _mm_set_ss(et2 - 2.0f)));
+                vnni_pv_pair32_avx512(&f[4], &f[5], (const uint32_t *)(pv64 +  0),
+                                      vp->qs[sub][4], vp->qs[sub][5], sc2, v_s8_lut, v_0f);
+            }
+            if (sum3 > 0 && pt3 > -1e20f) {
+                float sc3 = _mm_cvtss_f32(_mm_scalef_ss(_mm_set_ss(1.0f), _mm_set_ss(et3 - 2.0f)));
+                vnni_pv_pair32_avx512(&f[6], &f[7], (const uint32_t *)(pv64 + 32),
+                                      vp->qs[sub][6], vp->qs[sub][7], sc3, v_s8_lut, v_0f);
+            }
+        }
+    }
+    *running_max = row_max;
+    *running_den = denominator;
+}
+
+LUT_KV_TARGET_AVX512
+static float avx_score_to_buffer(const lut_k_page64_t *kp, const float *sink, int n_sink,
+                                 const prepared_q_t *pq, float scores[64]) {
+    __m512 s[4];
+    score_sealed_avx512(kp, sink, n_sink, pq, s);
+    for (int i = 0; i < 4; ++i) _mm512_storeu_ps(scores + 16*i, s[i]);
+    return hmax_ps_512(_mm512_max_ps(_mm512_max_ps(s[0], s[1]), _mm512_max_ps(s[2], s[3])));
+}
+
+LUT_KV_TARGET_AVX512
+static void avx_consume_buffer(const lut_v_page64_t *vp, const float scores[64], float tau,
+                               lut_kv_partial_t *part, lut_kv_profile_t *prof) {
+    __m512 s[4];
+    for (int i = 0; i < 4; ++i) s[i] = _mm512_loadu_ps(scores + 16*i);
+    __m512 f[8];
+    for (int i = 0; i < 8; ++i) f[i] = _mm512_load_ps(part->acc + 16*i);
+    consume_scores_avx512(vp, s, tau, f, &part->row_max, &part->denominator, prof);
+    for (int i = 0; i < 8; ++i) _mm512_store_ps(part->acc + 16*i, f[i]);
+}
 
 LUT_KV_TARGET_AVX512
 static void decode_query_paged_full_avx512(const lut_k_page64_t * restrict k_pool,
@@ -2147,16 +2333,8 @@ static void decode_query_paged_full_avx512(const lut_k_page64_t * restrict k_poo
                                            float tau_log2,
                                            lut_kv_partial_t * restrict part,
                                            lut_kv_profile_t * restrict prof) {
-    const __m512i lut_lo   = _mm512_load_si512(g_exp2_mxfp4_lut + 0);
-    const __m512i lut_hi   = _mm512_load_si512(g_exp2_mxfp4_lut + 64);
-    const __m512i v_s8_lut = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)k_lut_s8_twice));
-    const __m512i v_0f     = _mm512_set1_epi8(0x0F);
-
-    __m512 f0 = _mm512_load_ps(part->acc +   0), f1 = _mm512_load_ps(part->acc +  16);
-    __m512 f2 = _mm512_load_ps(part->acc +  32), f3 = _mm512_load_ps(part->acc +  48);
-    __m512 f4 = _mm512_load_ps(part->acc +  64), f5 = _mm512_load_ps(part->acc +  80);
-    __m512 f6 = _mm512_load_ps(part->acc +  96), f7 = _mm512_load_ps(part->acc + 112);
-
+    __m512 f[8];
+    for (int i = 0; i < 8; ++i) f[i] = _mm512_load_ps(part->acc + 16*i);
     float row_max     = part->row_max;
     float denominator = part->denominator;
 
@@ -2168,160 +2346,11 @@ static void decode_query_paged_full_avx512(const lut_k_page64_t * restrict k_poo
 
         int phys_p = page_table ? (int)page_table[p] : p;
         __m512 s_vec[4];
-        score_k_page64_avx512(pq, &k_pool[phys_p],
-                              &s_vec[0], &s_vec[1], &s_vec[2], &s_vec[3]);
-
-        if (__builtin_expect(p == 0 && k_sink != NULL && k_sink_len > 0, 0)) {
-            float s0_buf[16] __attribute__((aligned(64)));
-            _mm512_store_ps(s0_buf, s_vec[0]);
-            __m512 q0 = _mm512_load_ps(pq->q_perm +   0), q1 = _mm512_load_ps(pq->q_perm +  16);
-            __m512 q2 = _mm512_load_ps(pq->q_perm +  32), q3 = _mm512_load_ps(pq->q_perm +  48);
-            __m512 q4 = _mm512_load_ps(pq->q_perm +  64), q5 = _mm512_load_ps(pq->q_perm +  80);
-            __m512 q6 = _mm512_load_ps(pq->q_perm +  96), q7 = _mm512_load_ps(pq->q_perm + 112);
-            for (int t = 0; t < k_sink_len; ++t) {
-                const float *kr = k_sink + (size_t)t * LUT_KV_D_HEAD;
-                __m512 a0 = _mm512_mul_ps(q0, _mm512_load_ps(kr +   0));
-                __m512 a1 = _mm512_mul_ps(q1, _mm512_load_ps(kr +  16));
-                __m512 a2 = _mm512_mul_ps(q2, _mm512_load_ps(kr +  32));
-                __m512 a3 = _mm512_mul_ps(q3, _mm512_load_ps(kr +  48));
-                a0 = _mm512_fmadd_ps(q4, _mm512_load_ps(kr +  64), a0);
-                a1 = _mm512_fmadd_ps(q5, _mm512_load_ps(kr +  80), a1);
-                a2 = _mm512_fmadd_ps(q6, _mm512_load_ps(kr +  96), a2);
-                a3 = _mm512_fmadd_ps(q7, _mm512_load_ps(kr + 112), a3);
-                s0_buf[t] = _mm512_reduce_add_ps(
-                    _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
-            }
-            s_vec[0] = _mm512_load_ps(s0_buf);
-        }
-
-        float p_sub_arr[2];
-        p_sub_arr[0] = hmax_ps_512(_mm512_max_ps(s_vec[0], s_vec[1]));
-        p_sub_arr[1] = hmax_ps_512(_mm512_max_ps(s_vec[2], s_vec[3]));
-        float page_max = p_sub_arr[0] > p_sub_arr[1] ? p_sub_arr[0] : p_sub_arr[1];
-
-        if (__builtin_expect(prof != NULL, 0)) prof->pages_total++;
-        if (row_max > -INFINITY && (page_max - row_max) < tau_log2) {
-            if (__builtin_expect(prof != NULL, 0)) {
-                prof->pages_skipped++;
-                prof->groups_total   += 2u;
-                prof->groups_skipped += 2u;
-            }
-            continue;
-        }
-
-        const lut_v_page64_t *vp = &v_pool[phys_p];
-        for (int sub = 0; sub < 2; ++sub) {
-            float p_sub = p_sub_arr[sub];
-            if (__builtin_expect(prof != NULL, 0)) prof->groups_total++;
-
-            if (__builtin_expect(!(row_max > -INFINITY), 0)) {
-                row_max = p_sub;
-            } else if (__builtin_expect(p_sub > row_max, 0)) {
-                float alpha = exp2f(row_max - p_sub);
-                denominator *= alpha;
-                __m512 valpha = _mm512_set1_ps(alpha);
-                f0 = _mm512_mul_ps(f0, valpha); f1 = _mm512_mul_ps(f1, valpha);
-                f2 = _mm512_mul_ps(f2, valpha); f3 = _mm512_mul_ps(f3, valpha);
-                f4 = _mm512_mul_ps(f4, valpha); f5 = _mm512_mul_ps(f5, valpha);
-                f6 = _mm512_mul_ps(f6, valpha); f7 = _mm512_mul_ps(f7, valpha);
-                row_max = p_sub;
-            } else if ((p_sub - row_max) < tau_log2) {
-                if (__builtin_expect(prof != NULL, 0)) prof->groups_skipped++;
-                continue;
-            }
-
-            const __mmask16 m_lo = 0xFFFFu, m_hi = 0xFFFFu;
-            __m512 v_rmax = _mm512_set1_ps(row_max);
-            __m512 u_lo   = _mm512_sub_ps(s_vec[2 * sub + 0], v_rmax);
-            __m512 u_hi   = _mm512_sub_ps(s_vec[2 * sub + 1], v_rmax);
-
-            float fl_p = _mm_cvtss_f32(
-                _mm_round_ss(_mm_setzero_ps(), _mm_set_ss(p_sub - row_max),
-                             _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC)) - 2.0f;
-            if (fl_p < -127.0f) fl_p = -127.0f;
-            else if (fl_p > 127.0f) fl_p = 127.0f;
-
-            int sum_p2 = encode_32_denom_sum_avx512(u_lo, u_hi, fl_p, m_lo, m_hi, lut_lo, lut_hi);
-            if (sum_p2 == 0) continue;
-            denominator += _mm_cvtss_f32(
-                _mm_scalef_ss(_mm_set_ss((float)sum_p2), _mm_set_ss(fl_p - 1.0f)));
-
-            {
-                __m512 ut0_lo, ut0_hi, ut1_lo, ut1_hi;
-                __mmask16 nz0_lo, nz0_hi, nz1_lo, nz1_hi;
-                float pt0, pt1;
-                fuse_v_exp32_avx512(u_lo, u_hi, vp->exp[sub][0], m_lo, m_hi,
-                                    &ut0_lo, &ut0_hi, &nz0_lo, &nz0_hi, &pt0);
-                fuse_v_exp32_avx512(u_lo, u_hi, vp->exp[sub][1], m_lo, m_hi,
-                                    &ut1_lo, &ut1_hi, &nz1_lo, &nz1_hi, &pt1);
-
-                __m128 v_et = _mm_sub_ps(
-                    _mm_round_ps(_mm_setr_ps(pt0, pt1, 0.0f, 0.0f), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC),
-                    _mm_set1_ps(2.0f));
-                v_et = _mm_max_ps(_mm_set1_ps(-127.0f), _mm_min_ps(_mm_set1_ps(127.0f), v_et));
-                float et0 = _mm_cvtss_f32(v_et);
-                float et1 = _mm_cvtss_f32(_mm_movehdup_ps(v_et));
-
-                uint8_t pv64[64] __attribute__((aligned(64)));
-                int sum0 = 0, sum1 = 0;
-                encode_64_mxfp4_weights_avx512(
-                    ut0_lo, ut0_hi, et0, nz0_lo, nz0_hi,
-                    ut1_lo, ut1_hi, et1, nz1_lo, nz1_hi,
-                    lut_lo, lut_hi, pv64, &sum0, &sum1);
-
-                if (sum0 > 0 && pt0 > -1e20f) {
-                    float sc0 = _mm_cvtss_f32(_mm_scalef_ss(_mm_set_ss(1.0f), _mm_set_ss(et0 - 2.0f)));
-                    vnni_pv_pair32_avx512(&f0, &f1, (const uint32_t *)(pv64 +  0),
-                                          vp->qs[sub][0], vp->qs[sub][1], sc0, v_s8_lut, v_0f);
-                }
-                if (sum1 > 0 && pt1 > -1e20f) {
-                    float sc1 = _mm_cvtss_f32(_mm_scalef_ss(_mm_set_ss(1.0f), _mm_set_ss(et1 - 2.0f)));
-                    vnni_pv_pair32_avx512(&f2, &f3, (const uint32_t *)(pv64 + 32),
-                                          vp->qs[sub][2], vp->qs[sub][3], sc1, v_s8_lut, v_0f);
-                }
-            }
-            {
-                __m512 ut2_lo, ut2_hi, ut3_lo, ut3_hi;
-                __mmask16 nz2_lo, nz2_hi, nz3_lo, nz3_hi;
-                float pt2, pt3;
-                fuse_v_exp32_avx512(u_lo, u_hi, vp->exp[sub][2], m_lo, m_hi,
-                                    &ut2_lo, &ut2_hi, &nz2_lo, &nz2_hi, &pt2);
-                fuse_v_exp32_avx512(u_lo, u_hi, vp->exp[sub][3], m_lo, m_hi,
-                                    &ut3_lo, &ut3_hi, &nz3_lo, &nz3_hi, &pt3);
-
-                __m128 v_et = _mm_sub_ps(
-                    _mm_round_ps(_mm_setr_ps(pt2, pt3, 0.0f, 0.0f), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC),
-                    _mm_set1_ps(2.0f));
-                v_et = _mm_max_ps(_mm_set1_ps(-127.0f), _mm_min_ps(_mm_set1_ps(127.0f), v_et));
-                float et2 = _mm_cvtss_f32(v_et);
-                float et3 = _mm_cvtss_f32(_mm_movehdup_ps(v_et));
-
-                uint8_t pv64[64] __attribute__((aligned(64)));
-                int sum2 = 0, sum3 = 0;
-                encode_64_mxfp4_weights_avx512(
-                    ut2_lo, ut2_hi, et2, nz2_lo, nz2_hi,
-                    ut3_lo, ut3_hi, et3, nz3_lo, nz3_hi,
-                    lut_lo, lut_hi, pv64, &sum2, &sum3);
-
-                if (sum2 > 0 && pt2 > -1e20f) {
-                    float sc2 = _mm_cvtss_f32(_mm_scalef_ss(_mm_set_ss(1.0f), _mm_set_ss(et2 - 2.0f)));
-                    vnni_pv_pair32_avx512(&f4, &f5, (const uint32_t *)(pv64 +  0),
-                                          vp->qs[sub][4], vp->qs[sub][5], sc2, v_s8_lut, v_0f);
-                }
-                if (sum3 > 0 && pt3 > -1e20f) {
-                    float sc3 = _mm_cvtss_f32(_mm_scalef_ss(_mm_set_ss(1.0f), _mm_set_ss(et3 - 2.0f)));
-                    vnni_pv_pair32_avx512(&f6, &f7, (const uint32_t *)(pv64 + 32),
-                                          vp->qs[sub][6], vp->qs[sub][7], sc3, v_s8_lut, v_0f);
-                }
-            }
-        }
+        score_sealed_avx512(&k_pool[phys_p], k_sink, p == 0 && k_sink ? k_sink_len : 0, pq, s_vec);
+        consume_scores_avx512(v_pool + phys_p, s_vec, tau_log2, f, &row_max, &denominator, prof);
     }
-
-    _mm512_store_ps(part->acc +   0, f0); _mm512_store_ps(part->acc +  16, f1);
-    _mm512_store_ps(part->acc +  32, f2); _mm512_store_ps(part->acc +  48, f3);
-    _mm512_store_ps(part->acc +  64, f4); _mm512_store_ps(part->acc +  80, f5);
-    _mm512_store_ps(part->acc +  96, f6); _mm512_store_ps(part->acc + 112, f7);
-    part->row_max     = row_max;
+    for (int i = 0; i < 8; ++i) _mm512_store_ps(part->acc + 16*i, f[i]);
+    part->row_max = row_max;
     part->denominator = denominator;
 }
 
@@ -2437,6 +2466,30 @@ static void attend_raw_tail_avx512_impl(const float * restrict k_tail_cp,
 
 #endif /* LUT_KV_AVX512_BUILD */
 
+float lut_kv_score_page64(const lut_k_page64_t *kp, const float *sink, int n_sink,
+                          const lut_kv_prepared_q_t *pq, float scores[64]) {
+#if LUT_KV_AVX512_BUILD
+    if (lut_kv_has_avx512()) return avx_score_to_buffer(kp, sink, n_sink, pq, scores);
+#elif LUT_KV_NEON_BUILD
+    if (lut_kv_has_neon_dotprod()) return neon_score_sealed(kp, sink, n_sink, pq, scores);
+#endif
+    score_sealed_scalar(kp, sink, n_sink, pq, scores);
+    float peak = -INFINITY;
+    for (int t = 0; t < 64; ++t) if (scores[t] > peak) peak = scores[t];
+    return peak;
+}
+
+void lut_kv_accumulate_scores64(const lut_v_page64_t *vp, const float scores[64], float tau_log2,
+                                lut_kv_partial_t *part, lut_kv_profile_t *prof) {
+    init_static_tables();
+#if LUT_KV_AVX512_BUILD
+    if (lut_kv_has_avx512()) { avx_consume_buffer(vp, scores, tau_log2, part, prof); return; }
+#elif LUT_KV_NEON_BUILD
+    if (lut_kv_has_neon_dotprod()) { neon_consume_sealed(vp, scores, tau_log2, part, prof); return; }
+#endif
+    consume_sealed_scalar(vp, scores, tau_log2, part, prof);
+}
+
 int lut_kv_attention_paged_full_pages(const lut_k_page64_t * restrict k_pool,
                                       const lut_v_page64_t * restrict v_pool,
                                       const int32_t * restrict page_table,
@@ -2532,39 +2585,42 @@ int lut_kv_attention_raw_tail(const float * restrict k_tail_cp,
     return 0;
 }
 
-void lut_kv_partial_finalize(const lut_kv_partial_t * restrict parts,
-                             int n_parts,
-                             float * restrict out,
-                             float * restrict lse_out) {
-    if (!parts || !out || n_parts <= 0) return;
-    float global_max = -INFINITY;
+void lut_kv_partial_merge(const lut_kv_partial_t *restrict parts, int n_parts,
+                          lut_kv_partial_t *restrict result) {
+    if (!parts || !result || n_parts <= 0) return;
+    float global_max = result->row_max;
     for (int s = 0; s < n_parts; ++s) {
         if (parts[s].denominator > 0.0f && parts[s].row_max > global_max) {
             global_max = parts[s].row_max;
         }
     }
-    if (!(global_max > -INFINITY)) {
-        memset(out, 0, LUT_KV_D_HEAD * sizeof(float));
-        if (lse_out) *lse_out = -INFINITY;
-        return;
+    if (!(global_max > -INFINITY)) return;
+    if (result->denominator > 0.0f && result->row_max != global_max) {
+        float w = exp2f(result->row_max - global_max);
+        result->denominator *= w;
+        for (int j = 0; j < LUT_KV_D_HEAD; ++j) result->acc[j] *= w;
     }
-
-    float acc[LUT_KV_D_HEAD];
-    memset(acc, 0, sizeof(acc));
-    float total_denom = 0.0f;
+    result->row_max = global_max;
     for (int s = 0; s < n_parts; ++s) {
         if (parts[s].denominator <= 0.0f || !(parts[s].row_max > -INFINITY)) continue;
         float w = (parts[s].row_max == global_max) ? 1.0f : exp2f(parts[s].row_max - global_max);
-        total_denom += parts[s].denominator * w;
-        for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
-            acc[j] += parts[s].acc[j] * w;
-        }
+        result->denominator += parts[s].denominator * w;
+        for (int j = 0; j < LUT_KV_D_HEAD; ++j) result->acc[j] += parts[s].acc[j] * w;
     }
-    float inv_den = total_denom > 0.0f ? (1.0f / total_denom) : 0.0f;
-    for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
-        out[j] = acc[j] * inv_den;
+}
+
+void lut_kv_partial_finalize(const lut_kv_partial_t *restrict parts, int n_parts,
+                             float *restrict out, float *restrict lse_out) {
+    if (!parts || !out || n_parts <= 0) return;
+    lut_kv_partial_t merged;
+    if (n_parts == 1 && parts->denominator > 0.0f && parts->row_max > -INFINITY) {
+        merged = *parts;
+    } else {
+        lut_kv_partial_init(&merged);
+        lut_kv_partial_merge(parts, n_parts, &merged);
     }
-    if (lse_out) {
-        *lse_out = (total_denom > 0.0f) ? ((global_max + log2f(total_denom)) * LN2_F) : -INFINITY;
-    }
+    float inv_den = merged.denominator > 0.0f ? 1.0f / merged.denominator : 0.0f;
+    for (int j = 0; j < LUT_KV_D_HEAD; ++j) out[j] = merged.acc[j] * inv_den;
+    if (lse_out) *lse_out = merged.denominator > 0.0f ?
+        (merged.row_max + log2f(merged.denominator)) * LN2_F : -INFINITY;
 }

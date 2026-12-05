@@ -61,21 +61,22 @@ def _make_cpuinfer(subpools: int = 2, threads_per: int = 4):
 @_cpu_mark
 def test_page_manager_allocation_crop_and_reset():
     """Verify KTLutKVPageManager non-contiguous allocation, trim_to, and reset page reuse."""
-    pm = kt_lut_kv.KTLutKVPageManager(max_pages=8, page_size=64, shuffle_free_pool=True, seed=42)
+    pm = kt_lut_kv.KTLutKVPageManager(max_pages=8, page_size=128, shuffle_free_pool=True, seed=42)
     assert pm.num_used_pages == 0 and pm.num_free_pages == 8
 
-    n = pm.ensure_pages_for(200)  # ceil(200/64) = 4 pages
-    assert n == 4 and pm.num_used_pages == 4 and pm.num_free_pages == 4
-    first_4 = pm.block_table[:4].tolist()
-    assert len(set(first_4)) == 4 and all(0 <= p < 8 for p in first_4)
+    for length, pages in [(63, 1), (64, 1), (65, 1), (96, 1), (127, 1), (128, 1), (129, 2)]:
+        assert pm.ensure_pages_for(length) == pages
+        assert pm.num_used_pages == pages and pm.num_free_pages == 8 - pages
+    first_two = pm.block_table[:2].tolist()
+    assert len(set(first_two)) == 2 and all(0 <= page < 8 for page in first_two)
 
-    pm.trim_to(128)  # keep 2 pages, return 2
-    assert pm.num_used_pages == 2 and pm.num_free_pages == 6
-    assert pm.block_table[2].item() == -1 and pm.block_table[3].item() == -1
+    pm.trim_to(96)  # A sealed subblock plus 32 raw tokens still occupy one logical page.
+    assert pm.num_used_pages == 1 and pm.num_free_pages == 7
+    assert pm.block_table[0].item() == first_two[0] and pm.block_table[1].item() == -1
 
     pm.reset()
     assert pm.num_used_pages == 0 and pm.num_free_pages == 8
-    pm.ensure_pages_for(512)  # allocate all 8 pages
+    pm.ensure_pages_for(1024)  # allocate all eight 128-token pages
     all_8 = pm.block_table[:8].tolist()
     assert sorted(all_8) == list(range(8))
     print("[page_manager] allocation, trim_to, and reset reuse PASSED")
