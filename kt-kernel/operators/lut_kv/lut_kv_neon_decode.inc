@@ -208,8 +208,8 @@ static void neon_attend_page(const neon_page_source_t *src, int p, const prepare
         /* Keep the scalar score summation order near pruning/LUT boundaries. */
         const float *kr = raw + (size_t)t*LUT_KV_D_HEAD;
         float dot = 0.0f;
-        for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq->q_perm[j] * kr[j];
-        scores[t] = dot;
+        for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq->q_raw_scaled[j] * kr[j];
+        scores[t] = dot - pq->q_mu_log2;
     }
     for (int t = count; t < 64; ++t) scores[t] = -INFINITY;
     float peaks[2] = {neon_max32(scores), neon_max32(scores + 32)};
@@ -295,13 +295,13 @@ static void neon_raw_tail(const float *k, const float *v, int count, const prepa
                           int n_q, lut_kv_partial_t *parts) {
     for (int q = 0; q < n_q; ++q) {
         lut_kv_partial_t *part = parts + q;
-        float scores[64], peak = -INFINITY;
+        float scores[LUT_KV_DEFAULT_RESIDUAL_K], peak = -INFINITY;
         for (int t = 0; t < count; ++t) {
             const float *row = k + (size_t)t*LUT_KV_D_HEAD;
             float32x4_t sum = vdupq_n_f32(0);
             for (int j = 0; j < LUT_KV_D_HEAD; j += 4)
-                sum = vfmaq_f32(sum, vld1q_f32(row + j), vld1q_f32(pq[q].q_perm + j));
-            scores[t] = vaddvq_f32(sum);
+                sum = vfmaq_f32(sum, vld1q_f32(row + j), vld1q_f32(pq[q].q_raw_scaled + j));
+            scores[t] = vaddvq_f32(sum) - pq[q].q_mu_log2;
             if (scores[t] > peak) peak = scores[t];
         }
         if (peak > part->row_max) neon_update_max(part, peak);

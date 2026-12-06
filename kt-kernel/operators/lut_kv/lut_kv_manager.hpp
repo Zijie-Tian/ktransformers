@@ -26,14 +26,14 @@ class TP_LUT_KV {
     if (config.head_dim != LUT_KV_D_HEAD) {
       throw std::invalid_argument("TP_LUT_KV: head_dim must be 128");
     }
-    if (config.page_size != LUT_KV_PAGE_TOKENS) {
-      throw std::invalid_argument("TP_LUT_KV: page_size must be 64");
+    if (config.page_size < LUT_KV_PAGE_TOKENS || (config.page_size % LUT_KV_PAGE_TOKENS) != 0) {
+      throw std::invalid_argument("TP_LUT_KV: page_size must be a positive multiple of 64 (e.g. 128)");
     }
     if (config.q_head_num % config.kv_head_num != 0) {
       throw std::invalid_argument("TP_LUT_KV: q_head_num must be divisible by kv_head_num");
     }
-    if (config.sink_tokens < 0 || config.sink_tokens > LUT_KV_MAX_SINK) {
-      throw std::invalid_argument("TP_LUT_KV: sink_tokens must be in [0, 16]");
+    if (config.sink_tokens != 0) {
+      throw std::invalid_argument("TP_LUT_KV: sink_tokens must be 0 (all-quantized LUTAttn cache)");
     }
 
     tp_count = config.pool->config.subpool_count;
@@ -70,13 +70,8 @@ class TP_LUT_KV {
 
   size_t active_kv_bytes(int kv_len) const {
     if (kv_len <= 0) return 0;
-    const size_t n_full = (size_t)(kv_len / LUT_KV_PAGE_TOKENS);
-    const size_t tail = (size_t)(kv_len % LUT_KV_PAGE_TOKENS);
-    const size_t per_head_full = n_full * (sizeof(lut_k_page64_t) + sizeof(lut_v_page64_t));
-    const size_t per_head_sink =
-        (n_full > 0 && config.sink_tokens > 0) ? ((size_t)config.sink_tokens * LUT_KV_D_HEAD * sizeof(uint16_t)) : 0u;
-    const size_t per_head_tail = tail * 2u * LUT_KV_D_HEAD * sizeof(uint16_t);
-    return (size_t)config.kv_head_num * (per_head_full + per_head_sink + per_head_tail);
+    // All cached tokens are quantized: INT2-K (40 B/tok) + MXFP4-V (68 B/tok) = 108 B/tok per KV head (3.375 bpw).
+    return (size_t)config.kv_head_num * (size_t)kv_len * 108u;
   }
 
   double kv_bpw(int kv_len) const {
@@ -85,37 +80,47 @@ class TP_LUT_KV {
     return (double)active_kv_bytes(kv_len) * 8.0 / total_elems;
   }
 
-  void set_calib(int layer_idx, int kv_head_idx, const float* mu_k, const uint8_t* perm) {
+  void set_calib(int layer_idx, int kv_head_idx, const float* mu_k, const float* q_cov = nullptr) {
     validate_layer(layer_idx);
     if (kv_head_idx < 0 || kv_head_idx >= config.kv_head_num) {
       throw std::out_of_range("TP_LUT_KV::set_calib: kv_head_idx out of range");
     }
     for (int i = 0; i < tp_count; ++i) {
       if (tps[(size_t)i]->owns_kv_head(kv_head_idx)) {
-        tps[(size_t)i]->set_calib(layer_idx, kv_head_idx, mu_k, perm);
+        tps[(size_t)i]->set_calib(layer_idx, kv_head_idx, mu_k, q_cov);
         return;
       }
     }
   }
 
-  void set_calib_binding(int layer_idx, int kv_head_idx, intptr_t mu_k_ptr, intptr_t perm_ptr) {
+  void set_calib_binding(int layer_idx, int kv_head_idx, intptr_t mu_k_ptr, intptr_t q_cov_ptr = 0) {
     set_calib(layer_idx, kv_head_idx, reinterpret_cast<const float*>(mu_k_ptr),
-              reinterpret_cast<const uint8_t*>(perm_ptr));
+              reinterpret_cast<const float*>(q_cov_ptr));
   }
 
-  void calibrate_layer(int layer_idx, const void* k_calib, int n_tokens, LUTKVDtype dtype) {
+  void calibrate_layer(int layer_idx, const void* k_calib, int n_tokens, LUTKVDtype dtype,
+                       const void* q_calib = nullptr, int n_q_tokens = 0,
+                       int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP) {
     validate_layer(layer_idx);
     if (k_calib == nullptr || n_tokens <= 0) {
       throw std::invalid_argument("TP_LUT_KV::calibrate_layer: k_calib must be non-null and n_tokens > 0");
     }
-    dispatch_tp_shards(
-        [this, layer_idx, k_calib, n_tokens, dtype](int tp_idx) {
-          tps[(size_t)tp_idx]->calibrate_layer(layer_idx, k_calib, n_tokens, dtype);
-        });
+    if (q_calib != nullptr && n_q_tokens <= 0) {
+      throw std::invalid_argument("TP_LUT_KV::calibrate_layer: n_q_tokens must be > 0 when q_calib is provided");
+    }
+    if (calib_skip_tokens < 0) {
+      throw std::invalid_argument("TP_LUT_KV::calibrate_layer: calib_skip_tokens must be >= 0");
+    }
+    dispatch_tp_shards([this, layer_idx, k_calib, n_tokens, dtype, q_calib, n_q_tokens, calib_skip_tokens](int tp_idx) {
+      tps[(size_t)tp_idx]->calibrate_layer(layer_idx, k_calib, n_tokens, dtype, q_calib, n_q_tokens, calib_skip_tokens);
+    });
   }
 
-  void calibrate_layer_binding(int layer_idx, intptr_t k_calib_ptr, int n_tokens, LUTKVDtype dtype) {
-    calibrate_layer(layer_idx, reinterpret_cast<const void*>(k_calib_ptr), n_tokens, dtype);
+  void calibrate_layer_binding(int layer_idx, intptr_t k_calib_ptr, int n_tokens, LUTKVDtype dtype = LUTKVDtype::FP32,
+                               intptr_t q_calib_ptr = 0, int n_q_tokens = 0,
+                               int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP) {
+    calibrate_layer(layer_idx, reinterpret_cast<const void*>(k_calib_ptr), n_tokens, dtype,
+                    reinterpret_cast<const void*>(q_calib_ptr), n_q_tokens, calib_skip_tokens);
   }
 
   void reset_layer(int layer_idx) {

@@ -386,11 +386,12 @@ def run_verify(model, tokenizer, device: str, calib_path: str, cpuinfer) -> Dict
         cache = kt_lut_kv.KTLutKVCache.from_model_config(
             model.config,
             max_seq_len=1024,
-            sink_tokens=4,
+            sink_tokens=0,
             blasst_a=blasst_a,
             enable_split_kv=1,
             cpuinfer=cpuinfer,
-            calib_path=calib_path,
+            calib_path=calib_path or None,
+            auto_calibrate_on_prefill=not bool(calib_path),
             shuffle_page_pool=True,
         )
         toks, _, _, logits0 = run_prefill_and_decode(model, prompt_ids, cache, n_decode=48, chunk_size=chunk_sz)
@@ -450,11 +451,12 @@ def run_verify(model, tokenizer, device: str, calib_path: str, cpuinfer) -> Dict
         cache = kt_lut_kv.KTLutKVCache.from_model_config(
             model.config,
             max_seq_len=l_ctx + 128,
-            sink_tokens=4,
+            sink_tokens=0,
             blasst_a=blasst_a,
             enable_split_kv=1,
             cpuinfer=cpuinfer,
-            calib_path=calib_path,
+            calib_path=calib_path or None,
+            auto_calibrate_on_prefill=not bool(calib_path),
             shuffle_page_pool=True,
         )
         toks, pre_s, dec_s, _ = run_prefill_and_decode(model, p_ids, cache, n_decode=16, chunk_size=chunk_sz)
@@ -609,11 +611,12 @@ def run_bench(
             cache = kt_lut_kv.KTLutKVCache.from_model_config(
                 model.config,
                 max_seq_len=l_ctx + n_decode + 64,
-                sink_tokens=4,
+                sink_tokens=0,
                 blasst_a=ba,
                 enable_split_kv=1,
                 cpuinfer=cpuinfer,
-                calib_path=calib_path,
+                calib_path=calib_path or None,
+            auto_calibrate_on_prefill=not bool(calib_path),
                 record_timing=True,
             )
             # Warm pinned staging + WorkerPool spin window, then reset and time clean run
@@ -666,11 +669,12 @@ def run_bench(
                 cache = kt_lut_kv.KTLutKVCache.from_model_config(
                     model.config,
                     max_seq_len=l_ctx + 128,
-                    sink_tokens=4,
+                    sink_tokens=0,
                     blasst_a=ba,
                     enable_split_kv=1,
                     cpuinfer=cpuinfer,
-                    calib_path=calib_path,
+                    calib_path=calib_path or None,
+            auto_calibrate_on_prefill=not bool(calib_path),
                     record_timing=True,
                 )
                 _, pre_s, _, _ = run_prefill_and_decode(model, input_ids, cache, n_decode=2, chunk_size=512)
@@ -722,11 +726,12 @@ def run_bench(
         c_kt = kt_lut_kv.KTLutKVCache.from_model_config(
             cpu_model.config,
             max_seq_len=2560,
-            sink_tokens=4,
+            sink_tokens=0,
             blasst_a=1.0,
             enable_split_kv=1,
             cpuinfer=cpuinfer,
-            calib_path=calib_path,
+            calib_path=calib_path or None,
+            auto_calibrate_on_prefill=not bool(calib_path),
             record_timing=True,
         )
         _, pre_s, dec_s, _ = run_prefill_and_decode(cpu_model, cpu_ids, c_kt, n_decode=8, sync_cuda=False)
@@ -883,11 +888,12 @@ def run_pure_cpu_bench(
         cache = kt_lut_kv.KTLutKVCache.from_model_config(
             model.config,
             max_seq_len=l_ctx + kt_ndec + 64,
-            sink_tokens=4,
+            sink_tokens=0,
             blasst_a=0.0,
             enable_split_kv=1,
             cpuinfer=cpuinfer,
-            calib_path=calib_path,
+            calib_path=calib_path or None,
+            auto_calibrate_on_prefill=not bool(calib_path),
             record_timing=True,
         )
         with torch.inference_mode():
@@ -997,11 +1003,12 @@ def run_pure_cpu_bench(
                 c_kt = kt_lut_kv.KTLutKVCache.from_model_config(
                     model.config,
                     max_seq_len=l_ctx + 128,
-                    sink_tokens=4,
+                    sink_tokens=0,
                     blasst_a=ba,
                     enable_split_kv=1,
                     cpuinfer=cpuinfer,
-                    calib_path=calib_path,
+                    calib_path=calib_path or None,
+            auto_calibrate_on_prefill=not bool(calib_path),
                     record_timing=True,
                 )
                 _, pre_s, _, _ = run_prefill_and_decode(model, input_ids, c_kt, n_decode=1, chunk_size=512, sync_cuda=False)
@@ -1038,7 +1045,8 @@ def main():
     parser.add_argument(
         "--calib",
         type=str,
-        default="/home/zijie/Code/LUTAttn-SC/output/fixed4x32_bench/llama31_8b_calib_16x1024.pt",
+        default="",
+        help="Optional path to offline lutattn_v1 calibration .pt file (empty uses online auto-calibration)",
     )
     parser.add_argument("--device", type=str, default="auto", help="auto | cpu | cuda:N")
     parser.add_argument("--dtype", choices=["auto", "fp32", "bf16", "fp16"], default="auto")

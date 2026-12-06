@@ -57,15 +57,29 @@ def extension_info():
     return info
 
 
-def build_realistic_layer_kv(kv_len: int, q_head_num: int, kv_head_num: int, q_len: int, dtype: torch.dtype, seed: int = 42):
-    """Build synthetic post-RoPE Q/K/V matching `bench_mha_multicore.c` (~68-74% BLASST skip at a=1.0)."""
+def build_realistic_layer_kv(
+    kv_len: int,
+    q_head_num: int,
+    kv_head_num: int,
+    q_len: int,
+    dtype: torch.dtype,
+    seed: int = 42,
+    head_seed: int = 42,
+):
+    """Build synthetic post-RoPE Q/K/V matching `bench_mha_multicore.c` (~68-74% BLASST skip at a=1.0).
+
+    `head_seed` fixes the layer's head subspaces (`W_Q`/`W_K` directions & post-RoPE channel DC bias),
+    while `seed` draws independent token activations so offline calibration (`seed=456`) and test prompts
+    (`seed=123`) share the same layer geometry without token leakage.
+    """
+    gh = torch.Generator(device="cpu").manual_seed(head_seed)
     g = torch.Generator(device="cpu").manual_seed(seed)
     d = 128
     gqa = q_head_num // kv_head_num
 
-    sink_dir = torch.randn((kv_head_num, d), generator=g, dtype=torch.float32)
-    needle_dir = torch.randn((kv_head_num, d), generator=g, dtype=torch.float32)
-    topic_dir = torch.randn((kv_head_num, d), generator=g, dtype=torch.float32)
+    sink_dir = torch.randn((kv_head_num, d), generator=gh, dtype=torch.float32)
+    needle_dir = torch.randn((kv_head_num, d), generator=gh, dtype=torch.float32)
+    topic_dir = torch.randn((kv_head_num, d), generator=gh, dtype=torch.float32)
 
     q = torch.randn((q_len, q_head_num, d), generator=g, dtype=torch.float32) * 0.55
     for hq in range(q_head_num):
@@ -92,7 +106,7 @@ def build_realistic_layer_kv(kv_len: int, q_head_num: int, kv_head_num: int, q_l
     )
     v[needle_pos:needle_end] += 1.10 * needle_dir.unsqueeze(0)
 
-    recent_start = max(1, kv_len - 64)
+    recent_start = max(1, kv_len - min(64, max(1, kv_len // 4)))
     base_k[recent_start:] = (
         0.45 * torch.randn((kv_len - recent_start, kv_head_num, d), generator=g, dtype=torch.float32)
         + 0.65 * topic_dir.unsqueeze(0)
@@ -126,16 +140,17 @@ def bench_decode_case(
 ):
     td = torch.bfloat16
     kt_dt = kt_kernel_ext.lut_kv.LUTKVDtype.BF16
-    max_pages = (kv_len + 63) // 64
+    max_pages = (kv_len + 127) // 128
     scale = 1.0 / math.sqrt(128.0)
 
-    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(layer_num, q_head_num, kv_head_num, max_pages, 4, blasst_a, enable_split_kv, cpuinfer.backend_)
+    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(layer_num, q_head_num, kv_head_num, max_pages, 0, blasst_a, enable_split_kv, cpuinfer.backend_)
     op = kt_kernel_ext.lut_kv.TP_LUT_KV(cfg)
     page_table = torch.arange(max_pages, dtype=torch.int32).contiguous()
 
     q, k, v = build_realistic_layer_kv(kv_len, q_head_num, kv_head_num, 1, td, seed=123)
+    q_cal, _, _ = build_realistic_layer_kv(64, q_head_num, kv_head_num, 64, td, seed=987)
     for l in range(layer_num):
-        op.calibrate_layer(l, k.data_ptr(), min(kv_len, 4096), kt_dt)
+        op.calibrate_layer(l, k.data_ptr(), min(kv_len, 4096), kt_dt, q_cal.data_ptr(), 64)
         op.append_kv(l, k.data_ptr(), v.data_ptr(), kv_len, page_table.data_ptr(), 0, kt_dt)
 
     out = torch.empty((1, q_head_num, 128), dtype=td).contiguous()
@@ -181,16 +196,17 @@ def bench_prefill_case(
 ):
     td = torch.bfloat16
     kt_dt = kt_kernel_ext.lut_kv.LUTKVDtype.BF16
-    max_pages = (kv_len + 63) // 64
+    max_pages = (kv_len + 127) // 128
     scale = 1.0 / math.sqrt(128.0)
 
-    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(layer_num, q_head_num, kv_head_num, max_pages, 4, blasst_a, 1, cpuinfer.backend_)
+    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(layer_num, q_head_num, kv_head_num, max_pages, 0, blasst_a, 1, cpuinfer.backend_)
     op = kt_kernel_ext.lut_kv.TP_LUT_KV(cfg)
     page_table = torch.arange(max_pages, dtype=torch.int32).contiguous()
 
     q, k, v = build_realistic_layer_kv(kv_len, q_head_num, kv_head_num, q_len, td, seed=456)
+    q_cal, _, _ = build_realistic_layer_kv(64, q_head_num, kv_head_num, 64, td, seed=987)
     for l in range(layer_num):
-        op.calibrate_layer(l, k.data_ptr(), min(kv_len, 4096), kt_dt)
+        op.calibrate_layer(l, k.data_ptr(), min(kv_len, 4096), kt_dt, q_cal.data_ptr(), 64)
         op.append_kv(l, k.data_ptr(), v.data_ptr(), kv_len, page_table.data_ptr(), 0, kt_dt)
 
     out = torch.empty((q_len, q_head_num, 128), dtype=td).contiguous()
@@ -222,12 +238,13 @@ def bench_prefill_case(
 def bench_pack_case(cpuinfer, q_head_num: int, kv_head_num: int, kv_len: int, warmup: int = 3, iters: int = 15):
     td = torch.bfloat16
     kt_dt = kt_kernel_ext.lut_kv.LUTKVDtype.BF16
-    max_pages = (kv_len + 63) // 64 + 1
-    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, max_pages, 4, 0.0, 1, cpuinfer.backend_)
+    max_pages = (kv_len + 127) // 128 + 1
+    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, max_pages, 0, 0.0, 1, cpuinfer.backend_)
     op = kt_kernel_ext.lut_kv.TP_LUT_KV(cfg)
     page_table = torch.arange(max_pages, dtype=torch.int32).contiguous()
     _, k, v = build_realistic_layer_kv(kv_len, q_head_num, kv_head_num, 1, td, seed=789)
-    op.calibrate_layer(0, k.data_ptr(), min(kv_len, 4096), kt_dt)
+    q_cal, _, _ = build_realistic_layer_kv(64, q_head_num, kv_head_num, 64, td, seed=987)
+    op.calibrate_layer(0, k.data_ptr(), min(kv_len, 4096), kt_dt, q_cal.data_ptr(), 64)
 
     # Bulk append_kv timing
     for _ in range(warmup):
@@ -240,19 +257,19 @@ def bench_pack_case(cpuinfer, q_head_num: int, kv_head_num: int, kv_len: int, wa
         bulk_ms.append((t1 - t0) / 1e6)
     bulk_ms.sort()
 
-    # Single-token decode append timing (63 non-sealing + 1 sealing = 1 full cycle of 64 tokens)
+    # Single-token in-place decode append timing across a full 128-token logical page
     k1 = k[:1].contiguous()
     v1 = v[:1].contiguous()
     non_seal_us = []
     seal_us = []
-    for _ in range(5):
+    for _ in range(4):
         op.reset_layer(0)
-        for pos in range(64):
+        for pos in range(128):
             t0 = time.perf_counter_ns()
             op.append_kv(0, k1.data_ptr(), v1.data_ptr(), 1, page_table.data_ptr(), pos, kt_dt)
             t1 = time.perf_counter_ns()
             us = (t1 - t0) / 1000.0
-            if pos == 63:
+            if pos in (63, 127):
                 seal_us.append(us)
             elif pos > 4:
                 non_seal_us.append(us)
@@ -441,14 +458,15 @@ def prepare_decode(backend, fmt, q, k, v, cpuinfer, threads):
 
     if backend == "lut-kv":
         ext = kt_kernel_ext.lut_kv
-        pages = (length + 63) // 64
+        pages = (length + 127) // 128
         alpha = 0.0 if fmt == "exact" else 1.0
-        config = ext.LUTKVConfig(1, q_heads, kv_heads, pages, 4, alpha, 1, cpuinfer.backend_)
+        config = ext.LUTKVConfig(1, q_heads, kv_heads, pages, 0, alpha, 1, cpuinfer.backend_)
         cache = ext.TP_LUT_KV(config)
         dtype = ext.LUTKVDtype.FP16 if q.dtype == torch.float16 else ext.LUTKVDtype.BF16
         table = torch.arange(pages, dtype=torch.int32)
         out = torch.empty_like(q)
-        cache.calibrate_layer(0, k.data_ptr(), min(length, 4096), dtype)
+        q_cal, k_cal, _ = build_realistic_layer_kv(512, q_heads, kv_heads, 64, q.dtype, seed=456)
+        cache.calibrate_layer(0, k_cal.data_ptr(), 512, dtype, q_cal.data_ptr(), 64)
         cache.append_kv(0, k.data_ptr(), v.data_ptr(), length, table.data_ptr(), 0, dtype)
 
         def lut_forward():
@@ -477,6 +495,7 @@ def prepare_decode(backend, fmt, q, k, v, cpuinfer, threads):
     values[:length].copy_(v)
     cache.get_and_update_kvcache_fp16(keys.data_ptr(), values.data_ptr(), 0, table.data_ptr(),
                                      1, pages, empty_len.data_ptr(), pages * 128, cpuinfer.backend_)
+    del keys, values
 
     def native_forward():
         cache.attn(query.data_ptr(), out.data_ptr(), lse.data_ptr(), 0, 0, 1, 1, pages,
@@ -556,8 +575,8 @@ def bench_wrapper_prefill(lengths, history, threads, dtype, device, alpha, warmu
         q, k, v = build_realistic_layer_kv(history + length, hq, hk, length, dtype, seed=123)
         cache = KTLutKVCache(1, hq, hk, max_seq_len=history + length, blasst_a=alpha, cpuinfer=pool)
         # Fixed calibration for every sample, independent of the future prompt.
-        _, k_cal, _ = build_realistic_layer_kv(256, hq, hk, 1, dtype, seed=456)
-        cache.calibrate_layer(0, k_cal)
+        q_cal, k_cal, _ = build_realistic_layer_kv(256, hq, hk, 64, dtype, seed=456)
+        cache.calibrate_layer(0, k_cal, q_cal)
         query, keys, values = (x.to(device).transpose(0, 1).unsqueeze(0)
                                for x in (q, k[history:], v[history:]))
         samples = []

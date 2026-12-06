@@ -4,9 +4,9 @@
 """
 High-level Python wrapper for KTransformers' multi-core SIMD hybrid quantized
 KV-Cache Attention operator (`kt_kernel_ext.lut_kv`):
-  - Fixed 4x32 Post-RoPE Sym-INT2 Keys (2.50 bpw, BOS sink FP16, zero rotation)
-  - Unrotated zero-search OCP MXFP4 Values (4.25 bpw) -> ~3.38 bpw total KV
-  - Standard BLASST dynamic block sparsity + NUMA-local 64-token Paged KV Pool
+  - Canonical `LUTAttn` (`had_score`) Post-RoPE Sym-INT2 Keys (2.50 bpw, signed FWHT + 4x4 Query-cov refit)
+  - Unrotated zero-search OCP MXFP4 Values (4.25 bpw) -> 3.375 bpw total KV
+  - Standard BLASST dynamic block sparsity + NUMA-local 128-token Paged KV Pool (aligned with KT Q4_0)
 
 Provides:
   1. `KTLutKVPageManager`: physical 64-token page pool & block-table manager
@@ -202,17 +202,19 @@ class KTLutKVTimingStats:
 
 class KTLutKVPageManager:
     """
-    Physical 64-token page pool allocator and contiguous `int32` block-table manager.
+    Physical page pool allocator (default 128-token pages aligned with KT Q4_0) and contiguous `int32` block-table manager.
 
     All Transformer layers for a sequence share the same logical-to-physical
     page table (`block_table[logical_p] -> phys_p`), matching vLLM/SGLang
     PagedAttention semantics while each layer indexes into its own NUMA-local
-    `k_pool[layer, local_hk, phys_p]` and `v_pool[layer, local_hk, phys_p]`.
+    `k_pool` and `v_pool` (each 128-token page spans 2 contiguous 64-token subpages).
     """
 
-    def __init__(self, max_pages: int, page_size: int = 64, shuffle_free_pool: bool = False, seed: int = 0) -> None:
+    def __init__(self, max_pages: int, page_size: int = 128, shuffle_free_pool: bool = False, seed: int = 0) -> None:
         if max_pages <= 0:
             raise ValueError(f"max_pages must be positive, got {max_pages}")
+        if page_size < 64 or page_size % 64 != 0:
+            raise ValueError(f"page_size must be a positive multiple of 64, got {page_size}")
         self.max_pages = int(max_pages)
         self.page_size = int(page_size)
         page_ids = list(range(self.max_pages))
@@ -298,18 +300,19 @@ class KTLutKVCache(Cache):
         q_head_num: int,
         kv_head_num: int,
         max_seq_len: int = 16384,
-        sink_tokens: int = 4,
+        sink_tokens: int = 0,
         blasst_a: float = 0.0,
         enable_split_kv: int = 1,
         cpuinfer: Any = None,
         cpuinfer_threads: Optional[int] = None,
         threadpool_count: Optional[int] = None,
         numa_nodes: Optional[Sequence[int]] = None,
-        calib_path: Optional[str] = None,
+        calib_path: Optional[Union[str, os.PathLike, Dict[str, Any]]] = None,
         auto_calibrate_on_prefill: bool = False,
         use_async: bool = False,
         shuffle_page_pool: bool = False,
         record_timing: bool = False,
+        page_size: int = 128,
     ) -> None:
         if _HAS_TRANSFORMERS:
             super().__init__(layers=[])
@@ -318,10 +321,14 @@ class KTLutKVCache(Cache):
         self.q_head_num = int(q_head_num)
         self.kv_head_num = int(kv_head_num)
         self.head_dim = 128
-        self.page_size = 64
+        self.page_size = int(page_size)
+        if self.page_size < 64 or self.page_size % 64 != 0:
+            raise ValueError(f"page_size must be a positive multiple of 64, got {self.page_size}")
         self.max_seq_len = int(max_seq_len)
         self.max_pages = max(1, (self.max_seq_len + self.page_size - 1) // self.page_size + 1)
         self.sink_tokens = int(sink_tokens)
+        if self.sink_tokens != 0:
+            raise ValueError(f"KTLutKVCache uses all-quantized LUTAttn (sink_tokens must be 0, got {self.sink_tokens})")
         self.blasst_a = float(blasst_a)
         self.enable_split_kv = int(enable_split_kv)
         self.auto_calibrate_on_prefill = bool(auto_calibrate_on_prefill)
@@ -354,6 +361,7 @@ class KTLutKVCache(Cache):
             self.blasst_a,
             self.enable_split_kv,
             self.cpuinfer.backend_,
+            self.page_size,
         )
         self.op = self.ext.lut_kv.TP_LUT_KV(cfg)
 
@@ -390,41 +398,86 @@ class KTLutKVCache(Cache):
     # ------------------------------------------------------------------
     # Calibration management
     # ------------------------------------------------------------------
-    def load_calibration(self, calib_source: Union[str, os.PathLike, Dict[str, Any]]) -> None:
-        """Load offline `fixed4x32_v1` calibration (`mu_k`, `perm`) into all layers/heads."""
+    def load_calibration(self, calib_source: Any) -> None:
+        """Load offline `lutattn_v1` calibration (`mu_k`, optional `q_cov`) into all layers/heads."""
         if isinstance(calib_source, (str, os.PathLike)):
             payload = torch.load(os.fspath(calib_source), map_location="cpu", weights_only=False)
+        elif hasattr(calib_source, "mu_k"):
+            payload = {
+                "format": "lutattn_v1",
+                "mu_k": calib_source.mu_k,
+                "q_cov": getattr(calib_source, "q_cov", None),
+                "ridge": getattr(calib_source, "ridge", 0.08),
+            }
         else:
             payload = calib_source
 
-        mu_k = payload["mu_k"].to(device="cpu", dtype=torch.float32).contiguous()
-        perm = payload["perm"].to(device="cpu", dtype=torch.uint8).contiguous()
-        if tuple(mu_k.shape) != (self.layer_num, self.kv_head_num, 128):
+        fmt = payload.get("format", "lutattn_v1")
+        if fmt != "lutattn_v1":
+            raise ValueError(f"Expected lutattn_v1 calibration payload, got format={fmt!r}")
+        ridge = float(payload.get("ridge", 0.08))
+        if not math.isfinite(ridge) or abs(ridge - 0.08) > 1e-6:
+            raise ValueError(f"KTLutKVCache requires ridge == 0.08, got {ridge!r}")
+        seed_base = int(payload.get("had_sign_seed_base", 314159))
+        if seed_base != 314159:
+            raise ValueError(f"KTLutKVCache requires had_sign_seed_base == 314159, got {seed_base}")
+
+        mu_k = payload["mu_k"].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if tuple(mu_k.shape) != (self.layer_num, self.kv_head_num, 128) or not torch.isfinite(mu_k).all():
             raise ValueError(
-                f"Calibration mu_k shape {tuple(mu_k.shape)} != expected "
-                f"({self.layer_num}, {self.kv_head_num}, 128)"
+                f"Calibration mu_k must be finite ({self.layer_num}, {self.kv_head_num}, 128), "
+                f"got {tuple(mu_k.shape)}"
             )
-        if tuple(perm.shape) != (self.layer_num, self.kv_head_num, 128):
-            raise ValueError(
-                f"Calibration perm shape {tuple(perm.shape)} != expected "
-                f"({self.layer_num}, {self.kv_head_num}, 128)"
-            )
+
+        q_cov_raw = payload.get("q_cov")
+        q_cov: Optional[torch.Tensor] = None
+        if q_cov_raw is not None:
+            q_cov = q_cov_raw.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if (
+                tuple(q_cov.shape) != (self.layer_num, self.kv_head_num, 128, 128)
+                or not torch.isfinite(q_cov).all()
+            ):
+                raise ValueError(
+                    f"Calibration q_cov must be finite ({self.layer_num}, {self.kv_head_num}, 128, 128), "
+                    f"got {tuple(q_cov.shape)}"
+                )
 
         for layer_idx in range(self.layer_num):
             for hk in range(self.kv_head_num):
+                q_cov_ptr = int(q_cov[layer_idx, hk].data_ptr()) if q_cov is not None else 0
                 self.op.set_calib(
                     layer_idx,
                     hk,
                     int(mu_k[layer_idx, hk].data_ptr()),
-                    int(perm[layer_idx, hk].data_ptr()),
+                    q_cov_ptr,
                 )
             self._layer_calibrated[layer_idx] = True
 
-    def calibrate_layer(self, layer_idx: int, k_tokens: torch.Tensor) -> None:
-        """Calibrate a single layer online from `[n_tokens, kv_head_num, 128]` post-RoPE K."""
+    def calibrate_layer(
+        self,
+        layer_idx: int,
+        k_tokens: torch.Tensor,
+        q_tokens: Optional[torch.Tensor] = None,
+        calib_skip_tokens: int = 4,
+    ) -> None:
+        """Calibrate a single layer online from `[n_k, kv_head_num, 128]` post-RoPE K and optional `[n_q, q_head_num, 128]` Q."""
         k_cpu = k_tokens.detach().to(device="cpu").contiguous()
         kt_dt = _torch_dtype_to_lut_kv(k_cpu.dtype)
-        self.op.calibrate_layer(layer_idx, int(k_cpu.data_ptr()), int(k_cpu.shape[0]), kt_dt)
+        q_ptr = 0
+        n_q = 0
+        if q_tokens is not None and q_tokens.numel() > 0:
+            q_cpu = q_tokens.detach().to(device="cpu", dtype=k_cpu.dtype).contiguous()
+            q_ptr = int(q_cpu.data_ptr())
+            n_q = int(q_cpu.shape[0])
+        self.op.calibrate_layer(
+            layer_idx,
+            int(k_cpu.data_ptr()),
+            int(k_cpu.shape[0]),
+            kt_dt,
+            q_ptr,
+            n_q,
+            int(calib_skip_tokens),
+        )
         self._layer_calibrated[layer_idx] = True
 
     # ------------------------------------------------------------------
@@ -813,8 +866,9 @@ class KTLutKVCache(Cache):
             else:
                 k_cpu, v_cpu = k_t, v_t
 
-            if self.auto_calibrate_on_prefill and not self._layer_calibrated[layer_idx] and q_len >= 64:
-                self.calibrate_layer(layer_idx, k_cpu)
+            if self.auto_calibrate_on_prefill and not self._layer_calibrated[layer_idx] and q_len >= 16:
+                q_cal_cpu = query[0].transpose(0, 1).detach().to(device="cpu", dtype=k_cpu.dtype).contiguous()
+                self.calibrate_layer(layer_idx, k_cpu, q_cal_cpu)
 
             self._run_append_kv(layer_idx, k_cpu, v_cpu, kv_len_before=0)
             if self.record_timing:

@@ -68,9 +68,15 @@ static const float k_mxfp4_levels[8] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f
 };
 
-static const float k_int2_clip_ratios[7] = {
-    1.00f, 0.88f, 0.78f, 0.70f, 0.64f, 0.58f, 0.52f
+static const float k_lut_clip_seeds[3] = {
+    1.00f, 0.74f, 0.50f
 };
+
+/* Deterministic 128-bit sign mask matching `torch.Generator().manual_seed(314159 + 128)`.
+ * Bit i == 1 -> +1.0f, bit i == 0 -> -1.0f.
+ */
+static const uint64_t k_lut_had_sign128_lo = UINT64_C(0xda3d85648636b424);
+static const uint64_t k_lut_had_sign128_hi = UINT64_C(0x4a1e359c651c88fb);
 
 static uint8_t g_exp2_mxfp4_lut[128] __attribute__((aligned(64)));
 static int g_tables_ready = 0;
@@ -205,110 +211,278 @@ static inline int k_tok_byte_slot(int t) {
 }
 
 /* ========================================================================== *
- * 1. Offline Fixed 4x32 Post-RoPE Calibration (Center + Ascending-Range Perm)*
+ * 1. Signed FWHT & Offline LUTAttn (`had_score`) Post-RoPE Calibration       *
  * ========================================================================== */
 
-typedef struct {
-    float   range;
-    uint8_t ch;
-} ch_range_pair_t;
-
-static int cmp_ch_range_pair(const void *a, const void *b) {
-    const ch_range_pair_t *pa = (const ch_range_pair_t *)a;
-    const ch_range_pair_t *pb = (const ch_range_pair_t *)b;
-    if (pa->range < pb->range) return -1;
-    if (pa->range > pb->range) return 1;
-    return (int)pa->ch - (int)pb->ch;
+void lut_kv_hadamard_sign128(float sign_out[LUT_KV_D_HEAD]) {
+    if (!sign_out) return;
+    for (int i = 0; i < 64; ++i) {
+        sign_out[i] = ((k_lut_had_sign128_lo >> (unsigned)i) & 1u) ? 1.0f : -1.0f;
+    }
+    for (int i = 0; i < 64; ++i) {
+        sign_out[64 + i] = ((k_lut_had_sign128_hi >> (unsigned)i) & 1u) ? 1.0f : -1.0f;
+    }
 }
 
-int lut_kv_calibrate_fixed4x32(const float * restrict k_calib,
-                               int n_tokens,
-                               int sink_tokens,
-                               lut_kv_calib_t * restrict calib_out) {
-    if (!k_calib || !calib_out || n_tokens <= 0 || sink_tokens < 0) return -1;
+void lut_kv_fwht128(float v[LUT_KV_D_HEAD]) {
+    if (!v) return;
+    for (int len = 1; len < LUT_KV_D_HEAD; len <<= 1) {
+        int step = len << 1;
+        for (int i = 0; i < LUT_KV_D_HEAD; i += step) {
+            for (int j = 0; j < len; ++j) {
+                float a = v[i + j];
+                float b = v[i + j + len];
+                v[i + j]       = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    const float inv_sqrt128 = 0.08838834764831844f; /* 1 / sqrt(128) */
+    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+        v[i] *= inv_sqrt128;
+    }
+}
 
-    int start_t = (n_tokens > sink_tokens) ? sink_tokens : 0;
-    int count   = n_tokens - start_t;
+static void transform_k_row128(const float * restrict src,
+                               const float * restrict mu_k,
+                               const float sign[LUT_KV_D_HEAD],
+                               float dst[LUT_KV_D_HEAD]) {
+    if (mu_k) {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            dst[i] = (src[i] - mu_k[i]) * sign[i];
+        }
+    } else {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            dst[i] = src[i] * sign[i];
+        }
+    }
+    lut_kv_fwht128(dst);
+}
 
-    double sum[LUT_KV_D_HEAD];
-    float  cmin[LUT_KV_D_HEAD];
-    float  cmax[LUT_KV_D_HEAD];
-    for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
-        sum[j]  = 0.0;
-        cmin[j] = FLT_MAX;
-        cmax[j] = -FLT_MAX;
+void lut_kv_transform_k_rows(const float * restrict k_src,
+                             int n_rows,
+                             const lut_kv_calib_t * restrict calib,
+                             float * restrict dst) {
+    if (!k_src || !dst || n_rows <= 0) return;
+    float sign[LUT_KV_D_HEAD];
+    lut_kv_hadamard_sign128(sign);
+    const float *mu = calib ? calib->mu_k : NULL;
+    for (int t = 0; t < n_rows; ++t) {
+        transform_k_row128(k_src + (size_t)t * LUT_KV_D_HEAD,
+                           mu,
+                           sign,
+                           dst + (size_t)t * LUT_KV_D_HEAD);
+    }
+}
+
+void lut_kv_calib_init_identity(lut_kv_calib_t * restrict calib_out) {
+    if (!calib_out) return;
+    memset(calib_out, 0, sizeof(*calib_out));
+}
+
+static void fwht128_double(double v[LUT_KV_D_HEAD]) {
+    for (int len = 1; len < LUT_KV_D_HEAD; len <<= 1) {
+        int step = len << 1;
+        for (int i = 0; i < LUT_KV_D_HEAD; i += step) {
+            for (int j = 0; j < len; ++j) {
+                double a = v[i + j];
+                double b = v[i + j + len];
+                v[i + j]       = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    const double inv_sqrt128 = 0.08838834764831844055;
+    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+        v[i] *= inv_sqrt128;
+    }
+}
+
+int lut_kv_calib_from_q_cov(const float * restrict mu_k,
+                            const float * restrict q_cov_128x128,
+                            lut_kv_calib_t * restrict calib_out) {
+    if (!calib_out) return -1;
+    memset(calib_out, 0, sizeof(*calib_out));
+
+    if (mu_k) {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            if (!isfinite(mu_k[i])) return -1;
+            calib_out->mu_k[i] = mu_k[i];
+        }
     }
 
-    for (int t = start_t; t < n_tokens; ++t) {
+    if (!q_cov_128x128) {
+        calib_out->has_score_metric = 0;
+        return 0;
+    }
+
+    float sign[LUT_KV_D_HEAD];
+    lut_kv_hadamard_sign128(sign);
+
+    /* Compute C' = T^T C T = H diag(s) C diag(s) H via 2D FWHT in double precision. */
+    double *mat = (double *)malloc((size_t)LUT_KV_D_HEAD * LUT_KV_D_HEAD * sizeof(double));
+    if (!mat) return -1;
+    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+        double si = (double)sign[i];
+        for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
+            float v = q_cov_128x128[(size_t)i * LUT_KV_D_HEAD + j];
+            if (!isfinite(v)) {
+                free(mat);
+                return -1;
+            }
+            mat[(size_t)i * LUT_KV_D_HEAD + j] = (double)v * si * (double)sign[j];
+        }
+        fwht128_double(mat + (size_t)i * LUT_KV_D_HEAD);
+    }
+
+    double col[LUT_KV_D_HEAD];
+    for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) col[i] = mat[(size_t)i * LUT_KV_D_HEAD + j];
+        fwht128_double(col);
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) mat[(size_t)i * LUT_KV_D_HEAD + j] = col[i];
+    }
+
+    double diag_sum = 0.0;
+    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+        for (int j = i; j < LUT_KV_D_HEAD; ++j) {
+            double sym = 0.5 * (mat[(size_t)i * LUT_KV_D_HEAD + j] +
+                                mat[(size_t)j * LUT_KV_D_HEAD + i]);
+            mat[(size_t)i * LUT_KV_D_HEAD + j] = sym;
+            mat[(size_t)j * LUT_KV_D_HEAD + i] = sym;
+        }
+        diag_sum += mat[(size_t)i * LUT_KV_D_HEAD + i];
+    }
+
+    double strength = diag_sum / (double)LUT_KV_D_HEAD;
+    if (!(strength > 1e-12)) strength = 1e-12;
+    double inv_strength = 1.0 / strength;
+
+    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+        for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
+            double w = mat[(size_t)i * LUT_KV_D_HEAD + j] * inv_strength;
+            if (i == j) w += (double)LUT_KV_SCOREFIT_RIDGE;
+            calib_out->score_metric[i][j] = (float)w;
+        }
+    }
+    free(mat);
+    calib_out->has_score_metric = 1;
+    return 0;
+}
+
+int lut_kv_calibrate_lutattn(const float * restrict k_calib,
+                             int n_k_tokens,
+                             const float * restrict q_calib,
+                             int n_q_tokens,
+                             int calib_skip_tokens,
+                             lut_kv_calib_t * restrict calib_out) {
+    if (!k_calib || !calib_out || n_k_tokens <= 0 || calib_skip_tokens < 0) return -1;
+    if (q_calib && n_q_tokens <= 0) return -1;
+
+    int start_t = (n_k_tokens > calib_skip_tokens) ? calib_skip_tokens : 0;
+    int count   = n_k_tokens - start_t;
+
+    double sum[LUT_KV_D_HEAD];
+    for (int j = 0; j < LUT_KV_D_HEAD; ++j) sum[j] = 0.0;
+
+    for (int t = start_t; t < n_k_tokens; ++t) {
         const float *row = k_calib + (size_t)t * LUT_KV_D_HEAD;
         for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
             float v = row[j];
             if (!isfinite(v)) return -1;
             sum[j] += (double)v;
-            if (v < cmin[j]) cmin[j] = v;
-            if (v > cmax[j]) cmax[j] = v;
         }
     }
 
-    ch_range_pair_t pairs[LUT_KV_D_HEAD];
+    float mu_k[LUT_KV_D_HEAD];
     for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
-        calib_out->mu_k[j] = (float)(sum[j] / (double)count);
-        pairs[j].range     = cmax[j] - cmin[j];
-        pairs[j].ch        = (uint8_t)j;
+        mu_k[j] = (float)(sum[j] / (double)count);
     }
 
-    qsort(pairs, LUT_KV_D_HEAD, sizeof(ch_range_pair_t), cmp_ch_range_pair);
-    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-        calib_out->perm[i]                = pairs[i].ch;
-        calib_out->inv_perm[pairs[i].ch]  = (uint8_t)i;
+    if (!q_calib || n_q_tokens <= 0) {
+        return lut_kv_calib_from_q_cov(mu_k, NULL, calib_out);
     }
-    return 0;
+
+    double *cov_acc = (double *)calloc((size_t)LUT_KV_D_HEAD * LUT_KV_D_HEAD, sizeof(double));
+    float  *cov_f32 = (float *)malloc((size_t)LUT_KV_D_HEAD * LUT_KV_D_HEAD * sizeof(float));
+    if (!cov_acc || !cov_f32) {
+        free(cov_acc);
+        free(cov_f32);
+        return -1;
+    }
+
+    for (int t = 0; t < n_q_tokens; ++t) {
+        const float *q = q_calib + (size_t)t * LUT_KV_D_HEAD;
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            if (!isfinite(q[i])) {
+                free(cov_acc);
+                free(cov_f32);
+                return -1;
+            }
+            double qi = (double)q[i];
+            double *dst = cov_acc + (size_t)i * LUT_KV_D_HEAD;
+            for (int j = i; j < LUT_KV_D_HEAD; ++j) {
+                dst[j] += qi * (double)q[j];
+            }
+        }
+    }
+
+    double inv_n = 1.0 / (double)n_q_tokens;
+    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+        for (int j = i; j < LUT_KV_D_HEAD; ++j) {
+            float val = (float)(cov_acc[(size_t)i * LUT_KV_D_HEAD + j] * inv_n);
+            cov_f32[(size_t)i * LUT_KV_D_HEAD + j] = val;
+            cov_f32[(size_t)j * LUT_KV_D_HEAD + i] = val;
+        }
+    }
+
+    int rc = lut_kv_calib_from_q_cov(mu_k, cov_f32, calib_out);
+    free(cov_acc);
+    free(cov_f32);
+    return rc;
 }
 
 int lut_kv_cache_set_calib(lut_kv_cache_t * restrict cache,
                            const lut_kv_calib_t * restrict calib) {
     if (!cache) return -1;
     if (!calib) {
-        for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
-            cache->mu_k[j]     = 0.0f;
-            cache->perm[j]     = (uint8_t)j;
-            cache->inv_perm[j] = (uint8_t)j;
-        }
-        cache->has_calib = 0;
+        memset(cache->mu_k, 0, sizeof(cache->mu_k));
+        free(cache->score_metric);
+        cache->score_metric     = NULL;
+        cache->has_calib        = 0;
+        cache->has_score_metric = 0;
         return 0;
     }
 
-    uint8_t seen[LUT_KV_D_HEAD];
-    memset(seen, 0, sizeof(seen));
     for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
         if (!isfinite(calib->mu_k[i])) return -1;
-        uint8_t p = calib->perm[i];
-        if (p >= LUT_KV_D_HEAD || seen[p]) return -1;
-        seen[p] = 1u;
     }
-
-    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-        cache->mu_k[i]                = calib->mu_k[i];
-        cache->perm[i]                = calib->perm[i];
-        cache->inv_perm[calib->perm[i]] = (uint8_t)i;
-    }
-    cache->has_calib = 1;
-    return 0;
-}
-
-static void center_permute_rows128(const float * restrict src,
-                                   const float mu_k[LUT_KV_D_HEAD],
-                                   const uint8_t perm[LUT_KV_D_HEAD],
-                                   int n_rows,
-                                   float * restrict dst) {
-    for (int t = 0; t < n_rows; ++t) {
-        const float *s = src + (size_t)t * LUT_KV_D_HEAD;
-        float       *d = dst + (size_t)t * LUT_KV_D_HEAD;
+    if (calib->has_score_metric) {
         for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-            uint8_t c = perm[i];
-            d[i] = s[c] - mu_k[c];
+            for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
+                if (!isfinite(calib->score_metric[i][j])) return -1;
+            }
         }
     }
+
+    if (calib->has_score_metric) {
+        if (!cache->score_metric) {
+            cache->score_metric = (float *)alloc_aligned64_zero(
+                (size_t)LUT_KV_D_HEAD * LUT_KV_D_HEAD * sizeof(float));
+            if (!cache->score_metric) return -1;
+        }
+        memcpy(cache->score_metric,
+               calib->score_metric,
+               (size_t)LUT_KV_D_HEAD * LUT_KV_D_HEAD * sizeof(float));
+        cache->has_score_metric = 1;
+    } else {
+        free(cache->score_metric);
+        cache->score_metric     = NULL;
+        cache->has_score_metric = 0;
+    }
+
+    memcpy(cache->mu_k, calib->mu_k, sizeof(cache->mu_k));
+    cache->has_calib = 1;
+    return 0;
 }
 
 /* ========================================================================== *
@@ -339,15 +513,13 @@ int lut_kv_cache_init(lut_kv_cache_t * restrict cache,
         lut_kv_cache_free(cache);
         return -1;
     }
-    for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
-        cache->mu_k[j]     = 0.0f;
-        cache->perm[j]     = (uint8_t)j;
-        cache->inv_perm[j] = (uint8_t)j;
-    }
-    cache->has_calib   = 0;
-    cache->sink_tokens = sink_tokens;
-    cache->max_tokens  = max_tokens;
-    cache->residual_k  = residual_k;
+    memset(cache->mu_k, 0, sizeof(cache->mu_k));
+    cache->score_metric     = NULL;
+    cache->has_calib        = 0;
+    cache->has_score_metric = 0;
+    cache->sink_tokens      = sink_tokens;
+    cache->max_tokens       = max_tokens;
+    cache->residual_k       = residual_k;
     return 0;
 }
 
@@ -359,6 +531,7 @@ void lut_kv_cache_free(lut_kv_cache_t * restrict cache) {
     free(cache->k_tail);
     free(cache->k_pending_raw);
     free(cache->v_pending_raw);
+    free(cache->score_metric);
     memset(cache, 0, sizeof(*cache));
 }
 
@@ -388,184 +561,355 @@ static inline uint8_t encode_mxfp4_nibble(float val, float inv_scale) {
     return (uint8_t)(mag | (signbit(val) ? 8u : 0u));
 }
 
-static void pack_k_page64_scalar(const float * restrict k_rows,
-                                 int count,
-                                 int skip_prefix,
-                                 int mse_clip_search,
-                                 lut_k_page64_t * restrict dst) {
-    memset(dst, 0, sizeof(*dst));
-
-    for (int t = skip_prefix; t < count; ++t) {
-        int byte_slot = k_tok_byte_slot(t);
-        const float *row = k_rows + (size_t)t * LUT_KV_D_HEAD;
-        for (int b = 0; b < 4; ++b) {
-            const float *grp = row + b * 32;
-            float amax = 0.0f;
-            for (int j = 0; j < 32; ++j) {
-                float a = fabsf(grp[j]);
-                if (a > amax) amax = a;
-            }
-            if (amax == 0.0f) {
-                dst->half_scales[b][t] = 0u;
-                continue;
-            }
-
-            uint16_t best_hscale_bits = 0u;
-            uint8_t best_u2[32] = {0};
-
-            if (!mse_clip_search) {
-                /* Canonical zero-search Fixed 4x32 path (c = 0.70 + single-pass h*). */
-                float sc = fp16_bits_to_fp32(
-                    fp32_to_fp16_bits((amax * LUT_KV_DEFAULT_CLIP_RATIO) / 1.5f));
-                float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 1.0f;
-                best_hscale_bits = fp32_to_fp16_bits(0.5f * sc);
-
-                float g_norm2 = 0.0f, z_norm2 = 0.0f, gz_dot = 0.0f;
-                for (int j = 0; j < 32; ++j) {
-                    int q = (int)nearbyintf(grp[j] * inv_sc + 1.5f);
-                    if (q < 0) q = 0;
-                    else if (q > 3) q = 3;
-                    best_u2[j] = (uint8_t)q;
-                    float zf = (float)(2 * q - 3);
-                    g_norm2 += grp[j] * grp[j];
-                    z_norm2 += zf * zf;
-                    gz_dot  += grp[j] * zf;
-                }
-                if (gz_dot > 0.0f && z_norm2 > 0.0f) {
-                    float hs_ip = g_norm2 / gz_dot;
-                    float hs_np = sqrtf(g_norm2 / z_norm2);
-                    best_hscale_bits = fp32_to_fp16_bits(0.5f * (hs_ip + hs_np));
-                }
-            } else {
-                float best_err = FLT_MAX;
-                for (int r = 0; r < 7; ++r) {
-                    float sc = fp16_bits_to_fp32(
-                        fp32_to_fp16_bits((amax * k_int2_clip_ratios[r]) / 1.5f));
-                    float hs = 0.5f * sc;
-                    float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 1.0f;
-                    float err = 0.0f;
-                    uint8_t cand_u2[32];
-                    for (int j = 0; j < 32; ++j) {
-                        int q = (int)nearbyintf(grp[j] * inv_sc + 1.5f);
-                        if (q < 0) q = 0;
-                        else if (q > 3) q = 3;
-                        cand_u2[j] = (uint8_t)q;
-                        float rec = (sc > 0.0f) ? ((float)(2 * q - 3) * hs) : 0.0f;
-                        float d = rec - grp[j];
-                        err += d * d;
-                    }
-                    if (err < best_err) {
-                        best_err = err;
-                        best_hscale_bits = fp32_to_fp16_bits(hs);
-                        memcpy(best_u2, cand_u2, 32);
-                    }
-                }
-                float g_norm2 = 0.0f, z_norm2 = 0.0f, gz_dot = 0.0f;
-                for (int j = 0; j < 32; ++j) {
-                    float zf = (float)(2 * (int)best_u2[j] - 3);
-                    g_norm2 += grp[j] * grp[j];
-                    z_norm2 += zf * zf;
-                    gz_dot  += grp[j] * zf;
-                }
-                if (gz_dot > 0.0f && z_norm2 > 0.0f) {
-                    float hs_ip = g_norm2 / gz_dot;
-                    float hs_np = sqrtf(g_norm2 / z_norm2);
-                    best_hscale_bits = fp32_to_fp16_bits(0.5f * (hs_ip + hs_np));
-                }
-            }
-
-            dst->half_scales[b][t] = best_hscale_bits;
-            for (int sg = 0; sg < 8; ++sg) {
-                uint8_t u0 = best_u2[4 * sg + 0];
-                uint8_t u1 = best_u2[4 * sg + 1];
-                uint8_t u2 = best_u2[4 * sg + 2];
-                uint8_t u3 = best_u2[4 * sg + 3];
-                uint8_t bit0 = (uint8_t)(((u0 & 1u) << 0) | ((u1 & 1u) << 1) |
-                                         ((u2 & 1u) << 2) | ((u3 & 1u) << 3));
-                uint8_t bit1 = (uint8_t)(((u0 >> 1) << 0) | ((u1 >> 1) << 1) |
-                                         ((u2 >> 1) << 2) | ((u3 >> 1) << 3));
-                dst->codes[b][sg][byte_slot] = (uint8_t)(bit0 | (bit1 << 4));
+/* Solve 4x4 linear system `A x = b` in double precision via partial pivoting.
+ * Returns 1 on success (all pivots non-singular and solution finite), 0 otherwise.
+ */
+static int solve_4x4_double(double A[4][4], const double b[4], double x[4]) {
+    double M[4][5];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) M[i][j] = A[i][j];
+        M[i][4] = b[i];
+    }
+    for (int col = 0; col < 4; ++col) {
+        int piv = col;
+        double max_abs = fabs(M[col][col]);
+        for (int r = col + 1; r < 4; ++r) {
+            double v = fabs(M[r][col]);
+            if (v > max_abs) {
+                max_abs = v;
+                piv = r;
             }
         }
+        if (!(max_abs > 1e-18)) return 0;
+        if (piv != col) {
+            for (int c = col; c < 5; ++c) {
+                double tmp = M[col][c];
+                M[col][c] = M[piv][c];
+                M[piv][c] = tmp;
+            }
+        }
+        double inv_piv = 1.0 / M[col][col];
+        for (int r = col + 1; r < 4; ++r) {
+            double factor = M[r][col] * inv_piv;
+            M[r][col] = 0.0;
+            for (int c = col + 1; c < 5; ++c) {
+                M[r][c] -= factor * M[col][c];
+            }
+        }
+    }
+    for (int i = 3; i >= 0; --i) {
+        double sum = M[i][4];
+        for (int c = i + 1; c < 4; ++c) sum -= M[i][c] * x[c];
+        x[i] = sum / M[i][i];
+        if (!isfinite(x[i])) return 0;
+    }
+    return 1;
+}
+
+/* 3-seed (1.0, 0.74, 0.5) x 2-iter per-group symmetric odd-grid INT2 MSE encoder.
+ * Exact match to `candidates.quantize_groups(groups, affine=False)`.
+ */
+static void encode_group32_3seed_mse_scalar(const float grp[32],
+                                            float best_z[32],
+                                            float *best_scale_out) {
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        float a = fabsf(grp[j]);
+        if (a > amax) amax = a;
+    }
+    float seed = amax / 3.0f;
+    float best_err = INFINITY;
+    float best_scale = 0.0f;
+    for (int j = 0; j < 32; ++j) best_z[j] = 1.0f;
+
+    for (int r = 0; r < 3; ++r) {
+        float scale = seed * k_lut_clip_seeds[r];
+        for (int iter = 0; iter < 2; ++iter) {
+            float safe = (scale > 0.0f) ? scale : 1.0f;
+            float thr  = 2.0f * safe;
+            float z[32];
+            float gz = 0.0f;
+            float zz = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                float x = grp[j];
+                float mag = (fabsf(x) > thr) ? 3.0f : 1.0f;
+                float zj = (x < 0.0f) ? -mag : mag;
+                z[j] = zj;
+                gz += x * zj;
+                zz += zj * zj;
+            }
+            scale = fp16_bits_to_fp32(fp32_to_fp16_bits(gz / zz));
+
+            float err = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                float d = grp[j] - scale * z[j];
+                err += d * d;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_scale = scale;
+                memcpy(best_z, z, 32u * sizeof(float));
+            }
+        }
+    }
+    *best_scale_out = best_scale;
+}
+
+/* Given assembled 4x4 normal matrix `N = Z^T W Z` and `rhs = Z^T W y`, solve for
+ * FP16-rounded group half-scales `h`, accept strictly lower weighted error, and flip
+ * codes for any negative scales so stored half-scales remain non-negative.
+ */
+static void scorefit_refit_from_normal(double normal[4][4],
+                                       const double rhs[4],
+                                       float codes[LUT_KV_D_HEAD],
+                                       float scales[4]) {
+    double sol[4];
+    int solved = solve_4x4_double(normal, rhs, sol);
+    if (solved) {
+        float cand[4];
+        for (int b = 0; b < 4; ++b) {
+            cand[b] = fp16_bits_to_fp32(fp32_to_fp16_bits((float)sol[b]));
+        }
+        double change = 0.0;
+        int all_finite = 1;
+        for (int i = 0; i < 4; ++i) {
+            if (!isfinite(cand[i])) {
+                all_finite = 0;
+                break;
+            }
+            double n_sum = 0.0;
+            for (int j = 0; j < 4; ++j) {
+                n_sum += normal[i][j] * ((double)cand[j] + (double)scales[j]);
+            }
+            change += ((double)cand[i] - (double)scales[i]) * (n_sum - 2.0 * rhs[i]);
+        }
+        if (all_finite && isfinite(change) && change < 0.0) {
+            for (int b = 0; b < 4; ++b) scales[b] = cand[b];
+        }
+    }
+
+    for (int b = 0; b < 4; ++b) {
+        if (scales[b] < 0.0f) {
+            float *zb = codes + 32 * b;
+            for (int j = 0; j < 32; ++j) zb[j] = -zb[j];
+            scales[b] = -scales[b];
+        }
+    }
+}
+
+static void scorefit_normal_rhs_scalar(const float y[LUT_KV_D_HEAD],
+                                       const float codes[LUT_KV_D_HEAD],
+                                       const float * restrict score_metric,
+                                       double normal[4][4],
+                                       double rhs[4]) {
+    float u[LUT_KV_D_HEAD];
+    for (int i = 0; i < 4; ++i) {
+        memset(u, 0, sizeof(u));
+        const float *zi = codes + 32 * i;
+        for (int k = 0; k < 32; ++k) {
+            const float *w_row = score_metric + (size_t)(32 * i + k) * LUT_KV_D_HEAD;
+            float zik = zi[k];
+            for (int d = 0; d < LUT_KV_D_HEAD; ++d) {
+                u[d] += zik * w_row[d];
+            }
+        }
+        for (int j = 0; j < 4; ++j) {
+            double dot = 0.0;
+            const float *uj = u + 32 * j;
+            const float *zj = codes + 32 * j;
+            for (int d = 0; d < 32; ++d) dot += (double)uj[d] * (double)zj[d];
+            normal[i][j] = dot;
+        }
+        double r_val = 0.0;
+        for (int d = 0; d < LUT_KV_D_HEAD; ++d) r_val += (double)u[d] * (double)y[d];
+        rhs[i] = r_val;
+    }
+}
+
+static void write_k_token_to_page(const float codes[LUT_KV_D_HEAD],
+                                  const float scales[4],
+                                  int t,
+                                  lut_k_page64_t * restrict dst) {
+    int byte_slot = k_tok_byte_slot(t);
+    for (int b = 0; b < 4; ++b) {
+        const float *zb = codes + 32 * b;
+        dst->half_scales[b][t] = fp32_to_fp16_bits(scales[b]);
+        for (int sg = 0; sg < 8; ++sg) {
+            uint8_t bit0 = 0u, bit1 = 0u;
+            for (int j = 0; j < 4; ++j) {
+                float zf = zb[4 * sg + j];
+                uint8_t u2 = (zf < -2.0f) ? 0u : (zf < 0.0f) ? 1u : (zf < 2.0f) ? 2u : 3u;
+                bit0 |= (uint8_t)((u2 & 1u) << j);
+                bit1 |= (uint8_t)((u2 >> 1) << j);
+            }
+            dst->codes[b][sg][byte_slot] = (uint8_t)(bit0 | (bit1 << 4));
+        }
+    }
+}
+
+static void pack_k_page64_slots_scalar(const float * restrict k_rows,
+                                       int start_tok,
+                                       int count,
+                                       int zero_dst,
+                                       const float * restrict mu_k,
+                                       const float * restrict score_metric,
+                                       lut_k_page64_t * restrict dst) {
+    if (zero_dst) memset(dst, 0, sizeof(*dst));
+    if (count <= 0) return;
+    float sign[LUT_KV_D_HEAD];
+    lut_kv_hadamard_sign128(sign);
+
+    for (int idx = 0; idx < count; ++idx) {
+        const int t = start_tok + idx;
+        const float *row = k_rows + (size_t)idx * LUT_KV_D_HEAD;
+        float y[LUT_KV_D_HEAD];
+        transform_k_row128(row, mu_k, sign, y);
+
+        float codes[LUT_KV_D_HEAD];
+        float scales[4];
+        for (int b = 0; b < 4; ++b) {
+            encode_group32_3seed_mse_scalar(y + b * 32, codes + b * 32, &scales[b]);
+        }
+
+        if (score_metric) {
+            double normal[4][4];
+            double rhs[4];
+            scorefit_normal_rhs_scalar(y, codes, score_metric, normal, rhs);
+            scorefit_refit_from_normal(normal, rhs, codes, scales);
+        }
+
+        write_k_token_to_page(codes, scales, t, dst);
     }
 }
 
 #if LUT_KV_AVX512_BUILD
 LUT_KV_TARGET_AVX512
-static void pack_k_page64_nosearch_avx512(const float * restrict k_rows,
-                                          int count,
-                                          int skip_prefix,
-                                          lut_k_page64_t * restrict dst) {
-    memset(dst, 0, sizeof(*dst));
-    const __m512  v_1p5 = _mm512_set1_ps(1.5f);
-    const __m512  v_2f  = _mm512_set1_ps(2.0f);
-    const __m512  v_3f  = _mm512_set1_ps(3.0f);
-    const __m512i v_0i  = _mm512_setzero_si512();
-    const __m512i v_1i  = _mm512_set1_epi32(1);
-    const __m512i v_2i  = _mm512_set1_epi32(2);
-    const __m512i v_3i  = _mm512_set1_epi32(3);
-    const float clip_div_mid = LUT_KV_DEFAULT_CLIP_RATIO / 1.5f;
-
-    for (int t = skip_prefix; t < count; ++t) {
-        int byte_slot = k_tok_byte_slot(t);
-        const float *row = k_rows + (size_t)t * LUT_KV_D_HEAD;
-        for (int b = 0; b < 4; ++b) {
-            const float *grp = row + b * 32;
-            __m512 lo = _mm512_loadu_ps(grp);
-            __m512 hi = _mm512_loadu_ps(grp + 16);
-            __m512 vmax = _mm512_max_ps(_mm512_abs_ps(lo), _mm512_abs_ps(hi));
-            __m256 m256 = _mm256_max_ps(_mm512_castps512_ps256(vmax),
-                                        _mm512_extractf32x8_ps(vmax, 1));
-            __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(m256),
-                                     _mm256_extractf128_ps(m256, 1));
-            m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-            m128 = _mm_max_ss(m128, _mm_movehdup_ps(m128));
-            float amax = _mm_cvtss_f32(m128);
-            if (!(amax > 0.0f)) {
-                dst->half_scales[b][t] = 0u;
-                continue;
+static void fwht128_avx512(float v[LUT_KV_D_HEAD]) {
+    /* Stages len = 1, 2, 4, 8 in scalar pairs, then 512-bit vector stages len = 16, 32, 64. */
+    for (int len = 1; len < 16; len <<= 1) {
+        int step = len << 1;
+        for (int i = 0; i < LUT_KV_D_HEAD; i += step) {
+            for (int j = 0; j < len; ++j) {
+                float a = v[i + j];
+                float b = v[i + j + len];
+                v[i + j]       = a + b;
+                v[i + j + len] = a - b;
             }
-
-            float sc = fp16_bits_to_fp32(fp32_to_fp16_bits(amax * clip_div_mid));
-            float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 1.0f;
-            __m512 v_inv = _mm512_set1_ps(inv_sc);
-
-            __m512i q_lo = _mm512_cvt_roundps_epi32(
-                _mm512_fmadd_ps(lo, v_inv, v_1p5),
-                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            __m512i q_hi = _mm512_cvt_roundps_epi32(
-                _mm512_fmadd_ps(hi, v_inv, v_1p5),
-                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            q_lo = _mm512_min_epi32(v_3i, _mm512_max_epi32(v_0i, q_lo));
-            q_hi = _mm512_min_epi32(v_3i, _mm512_max_epi32(v_0i, q_hi));
-
-            __m512 z_lo = _mm512_fmsub_ps(_mm512_cvtepi32_ps(q_lo), v_2f, v_3f);
-            __m512 z_hi = _mm512_fmsub_ps(_mm512_cvtepi32_ps(q_hi), v_2f, v_3f);
-
-            float g_norm2 = _mm512_reduce_add_ps(_mm512_fmadd_ps(lo, lo, _mm512_mul_ps(hi, hi)));
-            float gz_dot  = _mm512_reduce_add_ps(_mm512_fmadd_ps(lo, z_lo, _mm512_mul_ps(hi, z_hi)));
-            float z_norm2 = _mm512_reduce_add_ps(_mm512_fmadd_ps(z_lo, z_lo, _mm512_mul_ps(z_hi, z_hi)));
-
-            float hs = 0.5f * sc;
-            if (gz_dot > 0.0f && z_norm2 > 0.0f) {
-                hs = 0.5f * (g_norm2 / gz_dot + sqrtf(g_norm2 / z_norm2));
-            }
-            dst->half_scales[b][t] = fp32_to_fp16_bits(hs);
-
-            uint16_t b0_lo = (uint16_t)_mm512_test_epi32_mask(q_lo, v_1i);
-            uint16_t b1_lo = (uint16_t)_mm512_test_epi32_mask(q_lo, v_2i);
-            uint16_t b0_hi = (uint16_t)_mm512_test_epi32_mask(q_hi, v_1i);
-            uint16_t b1_hi = (uint16_t)_mm512_test_epi32_mask(q_hi, v_2i);
-
-            dst->codes[b][0][byte_slot] = (uint8_t)(((b0_lo >>  0) & 0xFu) | (((b1_lo >>  0) & 0xFu) << 4));
-            dst->codes[b][1][byte_slot] = (uint8_t)(((b0_lo >>  4) & 0xFu) | (((b1_lo >>  4) & 0xFu) << 4));
-            dst->codes[b][2][byte_slot] = (uint8_t)(((b0_lo >>  8) & 0xFu) | (((b1_lo >>  8) & 0xFu) << 4));
-            dst->codes[b][3][byte_slot] = (uint8_t)(((b0_lo >> 12) & 0xFu) | (((b1_lo >> 12) & 0xFu) << 4));
-            dst->codes[b][4][byte_slot] = (uint8_t)(((b0_hi >>  0) & 0xFu) | (((b1_hi >>  0) & 0xFu) << 4));
-            dst->codes[b][5][byte_slot] = (uint8_t)(((b0_hi >>  4) & 0xFu) | (((b1_hi >>  4) & 0xFu) << 4));
-            dst->codes[b][6][byte_slot] = (uint8_t)(((b0_hi >>  8) & 0xFu) | (((b1_hi >>  8) & 0xFu) << 4));
-            dst->codes[b][7][byte_slot] = (uint8_t)(((b0_hi >> 12) & 0xFu) | (((b1_hi >> 12) & 0xFu) << 4));
         }
+    }
+    __m512 r0 = _mm512_load_ps(v +   0), r1 = _mm512_load_ps(v +  16);
+    __m512 r2 = _mm512_load_ps(v +  32), r3 = _mm512_load_ps(v +  48);
+    __m512 r4 = _mm512_load_ps(v +  64), r5 = _mm512_load_ps(v +  80);
+    __m512 r6 = _mm512_load_ps(v +  96), r7 = _mm512_load_ps(v + 112);
+
+    /* len = 16 */
+    __m512 t0 = _mm512_add_ps(r0, r1), t1 = _mm512_sub_ps(r0, r1);
+    __m512 t2 = _mm512_add_ps(r2, r3), t3 = _mm512_sub_ps(r2, r3);
+    __m512 t4 = _mm512_add_ps(r4, r5), t5 = _mm512_sub_ps(r4, r5);
+    __m512 t6 = _mm512_add_ps(r6, r7), t7 = _mm512_sub_ps(r6, r7);
+    /* len = 32 */
+    r0 = _mm512_add_ps(t0, t2); r2 = _mm512_sub_ps(t0, t2);
+    r1 = _mm512_add_ps(t1, t3); r3 = _mm512_sub_ps(t1, t3);
+    r4 = _mm512_add_ps(t4, t6); r6 = _mm512_sub_ps(t4, t6);
+    r5 = _mm512_add_ps(t5, t7); r7 = _mm512_sub_ps(t5, t7);
+    /* len = 64 + normalize by 1/sqrt(128) */
+    const __m512 v_inv = _mm512_set1_ps(0.08838834764831844f);
+    _mm512_store_ps(v +   0, _mm512_mul_ps(_mm512_add_ps(r0, r4), v_inv));
+    _mm512_store_ps(v +  16, _mm512_mul_ps(_mm512_add_ps(r1, r5), v_inv));
+    _mm512_store_ps(v +  32, _mm512_mul_ps(_mm512_add_ps(r2, r6), v_inv));
+    _mm512_store_ps(v +  48, _mm512_mul_ps(_mm512_add_ps(r3, r7), v_inv));
+    _mm512_store_ps(v +  64, _mm512_mul_ps(_mm512_sub_ps(r0, r4), v_inv));
+    _mm512_store_ps(v +  80, _mm512_mul_ps(_mm512_sub_ps(r1, r5), v_inv));
+    _mm512_store_ps(v +  96, _mm512_mul_ps(_mm512_sub_ps(r2, r6), v_inv));
+    _mm512_store_ps(v + 112, _mm512_mul_ps(_mm512_sub_ps(r3, r7), v_inv));
+}
+
+LUT_KV_TARGET_AVX512
+static void scorefit_normal_rhs_avx512(const float y[LUT_KV_D_HEAD],
+                                       const float codes[LUT_KV_D_HEAD],
+                                       const float * restrict score_metric,
+                                       double normal[4][4],
+                                       double rhs[4]) {
+    float u[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+    for (int i = 0; i < 4; ++i) {
+        const float *zi = codes + 32 * i;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
+        __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+        for (int k = 0; k < 32; ++k) {
+            const float *w_row = score_metric + (size_t)(32 * i + k) * LUT_KV_D_HEAD;
+            __m512 vz = _mm512_set1_ps(zi[k]);
+            a0 = _mm512_fmadd_ps(vz, _mm512_loadu_ps(w_row +   0), a0);
+            a1 = _mm512_fmadd_ps(vz, _mm512_loadu_ps(w_row +  16), a1);
+            a2 = _mm512_fmadd_ps(vz, _mm512_loadu_ps(w_row +  32), a2);
+            a3 = _mm512_fmadd_ps(vz, _mm512_loadu_ps(w_row +  48), a3);
+            a4 = _mm512_fmadd_ps(vz, _mm512_loadu_ps(w_row +  64), a4);
+            a5 = _mm512_fmadd_ps(vz, _mm512_loadu_ps(w_row +  80), a5);
+            a6 = _mm512_fmadd_ps(vz, _mm512_loadu_ps(w_row +  96), a6);
+            a7 = _mm512_fmadd_ps(vz, _mm512_loadu_ps(w_row + 112), a7);
+        }
+        _mm512_store_ps(u +   0, a0); _mm512_store_ps(u +  16, a1);
+        _mm512_store_ps(u +  32, a2); _mm512_store_ps(u +  48, a3);
+        _mm512_store_ps(u +  64, a4); _mm512_store_ps(u +  80, a5);
+        _mm512_store_ps(u +  96, a6); _mm512_store_ps(u + 112, a7);
+
+        for (int j = 0; j < 4; ++j) {
+            double dot = 0.0;
+            const float *uj = u + 32 * j;
+            const float *zj = codes + 32 * j;
+            for (int d = 0; d < 32; ++d) dot += (double)uj[d] * (double)zj[d];
+            normal[i][j] = dot;
+        }
+        double r_val = 0.0;
+        for (int d = 0; d < LUT_KV_D_HEAD; ++d) r_val += (double)u[d] * (double)y[d];
+        rhs[i] = r_val;
+    }
+}
+
+LUT_KV_TARGET_AVX512
+static void pack_k_page64_slots_lutattn_avx512(const float * restrict k_rows,
+                                               int start_tok,
+                                               int count,
+                                               int zero_dst,
+                                               const float * restrict mu_k,
+                                               const float * restrict score_metric,
+                                               lut_k_page64_t * restrict dst) {
+    if (zero_dst) memset(dst, 0, sizeof(*dst));
+    if (count <= 0) return;
+    float sign[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+    lut_kv_hadamard_sign128(sign);
+
+    for (int idx = 0; idx < count; ++idx) {
+        const int t = start_tok + idx;
+        const float *row = k_rows + (size_t)idx * LUT_KV_D_HEAD;
+        float y[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+        if (mu_k) {
+            for (int i = 0; i < LUT_KV_D_HEAD; i += 16) {
+                __m512 vx = _mm512_sub_ps(_mm512_loadu_ps(row + i), _mm512_loadu_ps(mu_k + i));
+                _mm512_store_ps(y + i, _mm512_mul_ps(vx, _mm512_load_ps(sign + i)));
+            }
+        } else {
+            for (int i = 0; i < LUT_KV_D_HEAD; i += 16) {
+                _mm512_store_ps(y + i, _mm512_mul_ps(_mm512_loadu_ps(row + i), _mm512_load_ps(sign + i)));
+            }
+        }
+        fwht128_avx512(y);
+
+        float codes[LUT_KV_D_HEAD];
+        float scales[4];
+        for (int b = 0; b < 4; ++b) {
+            encode_group32_3seed_mse_scalar(y + b * 32, codes + b * 32, &scales[b]);
+        }
+
+        if (score_metric) {
+            double normal[4][4];
+            double rhs[4];
+            scorefit_normal_rhs_avx512(y, codes, score_metric, normal, rhs);
+            scorefit_refit_from_normal(normal, rhs, codes, scales);
+        }
+
+        write_k_token_to_page(codes, scales, t, dst);
     }
     _mm256_zeroupper();
 }
@@ -575,23 +919,40 @@ static void pack_k_page64_nosearch_avx512(const float * restrict k_rows,
 #include "lut_kv_neon_pack.inc"
 #endif
 
-static void pack_k_page64(const float * restrict k_rows,
-                          int count,
-                          int skip_prefix,
-                          int mse_clip_search,
-                          lut_k_page64_t * restrict dst) {
+static void pack_k_page64_slots(const float * restrict k_rows,
+                                int start_tok,
+                                int count,
+                                int zero_dst,
+                                const float * restrict mu_k,
+                                const float * restrict score_metric,
+                                lut_k_page64_t * restrict dst) {
 #if LUT_KV_AVX512_BUILD
-    if (!mse_clip_search && lut_kv_has_avx512()) {
-        pack_k_page64_nosearch_avx512(k_rows, count, skip_prefix, dst);
+    if (lut_kv_has_avx512()) {
+        pack_k_page64_slots_lutattn_avx512(k_rows, start_tok, count, zero_dst, mu_k, score_metric, dst);
         return;
     }
 #elif LUT_KV_NEON_BUILD
-    if (!mse_clip_search && lut_kv_has_neon_dotprod()) {
-        pack_k_page64_nosearch_neon(k_rows, count, skip_prefix, dst);
+    if (lut_kv_has_neon_dotprod()) {
+        pack_k_page64_slots_lutattn_neon(k_rows, start_tok, count, zero_dst, mu_k, score_metric, dst);
         return;
     }
 #endif
-    pack_k_page64_scalar(k_rows, count, skip_prefix, mse_clip_search, dst);
+    pack_k_page64_slots_scalar(k_rows, start_tok, count, zero_dst, mu_k, score_metric, dst);
+}
+
+static void pack_k_page64(const float * restrict k_rows,
+                          int count,
+                          int skip_prefix,
+                          const float * restrict mu_k,
+                          const float * restrict score_metric,
+                          lut_k_page64_t * restrict dst) {
+    pack_k_page64_slots(k_rows + (size_t)skip_prefix * LUT_KV_D_HEAD,
+                        skip_prefix,
+                        count - skip_prefix,
+                        1,
+                        mu_k,
+                        score_metric,
+                        dst);
 }
 
 static void pack_v_page64_scalar(const float * restrict v_rows,
@@ -982,21 +1343,21 @@ int lut_kv_cache_build(lut_kv_cache_t * restrict cache,
                        const float * restrict k_in,
                        const float * restrict v_in,
                        int n_tokens,
-                       int mse_clip_search) {
+                       int v_mse_scale_search) {
     if (!cache || !k_in || !v_in || n_tokens <= 0 || n_tokens > cache->max_tokens) return -1;
     init_static_tables();
-
-    float *k_work_buf = NULL;
-    if (cache->has_calib) {
-        k_work_buf = (float *)alloc_aligned64_zero(64u * LUT_KV_D_HEAD * sizeof(float));
-        if (!k_work_buf) return -1;
-    }
 
     int k_quant_pages = 0;
     int qk_tokens     = 0;
     if (cache->residual_k == 0) {
         k_quant_pages = (n_tokens + LUT_KV_PAGE_TOKENS - 1) / LUT_KV_PAGE_TOKENS;
         qk_tokens     = n_tokens;
+    } else if ((cache->residual_k % LUT_KV_PAGE_TOKENS) == 0) {
+        /* Standard LUTAttn block-flush cadence: flush complete `residual_k`-token blocks
+         * (e.g., 128 tokens = 2 x 64-token pages); trailing `< residual_k` tokens stay raw FP16.
+         */
+        qk_tokens     = (n_tokens / cache->residual_k) * cache->residual_k;
+        k_quant_pages = qk_tokens / LUT_KV_PAGE_TOKENS;
     } else {
         int quantizable_k = n_tokens > cache->residual_k ? (n_tokens - cache->residual_k) : 0;
         k_quant_pages     = quantizable_k / LUT_KV_PAGE_TOKENS;
@@ -1004,54 +1365,35 @@ int lut_kv_cache_build(lut_kv_cache_t * restrict cache,
     }
     int tail_k_tokens = n_tokens - qk_tokens;
 
-    /* BOS Sink tokens [0 .. k_sink_len) stay FP16 in centered+permuted space when page 0
-     * is quantized (`k_quant_pages > 0`). When `k_quant_pages == 0`, all tokens already sit
-     * in FP16 `k_tail`.
-     */
+    /* Optional sink tokens [0 .. k_sink_len) stay raw FP16 when page 0 is quantized. */
     int k_sink_len = 0;
     if (k_quant_pages > 0 && cache->sink_tokens > 0) {
         k_sink_len = (qk_tokens < cache->sink_tokens) ? qk_tokens : cache->sink_tokens;
         for (int t = 0; t < k_sink_len; ++t) {
             const float *src_row = k_in + (size_t)t * LUT_KV_D_HEAD;
             float       *dst_row = cache->k_sink + (size_t)t * LUT_KV_D_HEAD;
-            if (cache->has_calib) {
-                for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-                    uint8_t c = cache->perm[i];
-                    dst_row[i] = fp16_bits_to_fp32(fp32_to_fp16_bits(src_row[c] - cache->mu_k[c]));
-                }
-            } else {
-                for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-                    dst_row[i] = fp16_bits_to_fp32(fp32_to_fp16_bits(src_row[i]));
-                }
+            for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+                dst_row[i] = fp16_bits_to_fp32(fp32_to_fp16_bits(src_row[i]));
             }
         }
     }
 
+    const float *mu_ptr     = cache->has_calib ? cache->mu_k : NULL;
+    const float *metric_ptr = cache->has_score_metric ? cache->score_metric : NULL;
     for (int p = 0; p < k_quant_pages; ++p) {
         int base = p * LUT_KV_PAGE_TOKENS;
         int cnt  = (qk_tokens - base < LUT_KV_PAGE_TOKENS) ? (qk_tokens - base) : LUT_KV_PAGE_TOKENS;
         int skip_prefix = (p == 0) ? k_sink_len : 0;
         const float *k_src = k_in + (size_t)base * LUT_KV_D_HEAD;
-        if (cache->has_calib) {
-            center_permute_rows128(k_src, cache->mu_k, cache->perm, cnt, k_work_buf);
-            pack_k_page64(k_work_buf, cnt, skip_prefix, mse_clip_search, &cache->k_pages[p]);
-        } else {
-            pack_k_page64(k_src, cnt, skip_prefix, mse_clip_search, &cache->k_pages[p]);
-        }
+        pack_k_page64(k_src, cnt, skip_prefix, mu_ptr, metric_ptr, &cache->k_pages[p]);
     }
 
+    /* Trailing `< residual_k` K tokens stay raw unrotated FP16 (neither centered nor rotated). */
     for (int t = 0; t < tail_k_tokens; ++t) {
         const float *src_row = k_in + (size_t)(qk_tokens + t) * LUT_KV_D_HEAD;
         float       *dst_row = cache->k_tail + (size_t)t * LUT_KV_D_HEAD;
-        if (cache->has_calib) {
-            for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-                uint8_t c = cache->perm[i];
-                dst_row[i] = fp16_bits_to_fp32(fp32_to_fp16_bits(src_row[c] - cache->mu_k[c]));
-            }
-        } else {
-            for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-                dst_row[i] = fp16_bits_to_fp32(fp32_to_fp16_bits(src_row[i]));
-            }
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            dst_row[i] = fp16_bits_to_fp32(fp32_to_fp16_bits(src_row[i]));
         }
     }
 
@@ -1060,7 +1402,7 @@ int lut_kv_cache_build(lut_kv_cache_t * restrict cache,
     for (int p = 0; p < total_v_pages; ++p) {
         int base = p * LUT_KV_PAGE_TOKENS;
         int cnt  = (n_tokens - base < LUT_KV_PAGE_TOKENS) ? (n_tokens - base) : LUT_KV_PAGE_TOKENS;
-        pack_v_page64(v_in + (size_t)base * LUT_KV_D_HEAD, cnt, mse_clip_search, &cache->v_pages[p]);
+        pack_v_page64(v_in + (size_t)base * LUT_KV_D_HEAD, cnt, v_mse_scale_search, &cache->v_pages[p]);
     }
 
     cache->k_sink_len       = k_sink_len;
@@ -1069,33 +1411,38 @@ int lut_kv_cache_build(lut_kv_cache_t * restrict cache,
     cache->k_tail_len       = tail_k_tokens;
     cache->v_tail_len       = n_tokens % LUT_KV_PAGE_TOKENS;
     cache->l_kv             = n_tokens;
-
-    free(k_work_buf);
     return 0;
 }
 
 /* ========================================================================== *
- * 3. Shared Query T-MAC LUT Preparation (Fixed 4x32 Perm, Zero Rotation)     *
+ * 3. Shared Query T-MAC LUT Preparation (Signed FWHT + Raw Tail Shift)       *
  * ========================================================================== */
 
 typedef lut_kv_prepared_q_t prepared_q_t;
 
-static void prepare_query_lut_raw(const uint8_t * restrict perm,
+static void prepare_query_lut_raw(const float * restrict mu_k,
                                   int has_calib,
                                   const float * restrict q_row,
                                   float scale,
                                   prepared_q_t * restrict pq) {
     float score_log2_scale = scale * LOG2_E_F;
-    if (has_calib && perm) {
-        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-            pq->q_perm[i] = q_row[perm[i]];
+    float sign[LUT_KV_D_HEAD];
+    float q_rot[LUT_KV_D_HEAD];
+    lut_kv_hadamard_sign128(sign);
+
+    double q_mu_dot = 0.0;
+    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+        q_rot[i] = q_row[i] * sign[i];
+        pq->q_raw_scaled[i] = q_row[i] * score_log2_scale;
+        if (has_calib && mu_k) {
+            q_mu_dot += (double)q_row[i] * (double)mu_k[i];
         }
-    } else {
-        memcpy(pq->q_perm, q_row, LUT_KV_D_HEAD * sizeof(float));
     }
+    pq->q_mu_log2 = (float)(q_mu_dot * (double)score_log2_scale);
+    lut_kv_fwht128(q_rot);
 
     for (int b = 0; b < 4; ++b) {
-        const float *qb = pq->q_perm + b * 32;
+        const float *qb = q_rot + b * 32;
         float max_abssum = 0.0f;
         for (int sg = 0; sg < 8; ++sg) {
             float s = fabsf(qb[4 * sg + 0]) + fabsf(qb[4 * sg + 1]) +
@@ -1125,16 +1472,13 @@ static void prepare_query_lut_raw(const uint8_t * restrict perm,
             }
         }
     }
-    for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
-        pq->q_perm[j] *= score_log2_scale;
-    }
 }
 
 static void prepare_query_lut(const lut_kv_cache_t * restrict cache,
                               const float * restrict q_row,
                               float scale,
                               prepared_q_t * restrict pq) {
-    prepare_query_lut_raw(cache->perm, cache->has_calib, q_row, scale, pq);
+    prepare_query_lut_raw(cache->has_calib ? cache->mu_k : NULL, cache->has_calib, q_row, scale, pq);
 }
 
 /* ========================================================================== *
@@ -1302,8 +1646,8 @@ int lut_kv_attention_decode_scalar(const lut_kv_cache_t * restrict cache,
                     for (int t = 0; t < cache->k_sink_len; ++t) {
                         const float *kr = cache->k_sink + (size_t)t * LUT_KV_D_HEAD;
                         float dot = 0.0f;
-                        for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq.q_perm[j] * kr[j];
-                        scores[t] = dot;
+                        for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq.q_raw_scaled[j] * kr[j];
+                        scores[t] = dot - pq.q_mu_log2;
                     }
                 }
                 for (int t = page_cnt; t < 64; ++t) scores[t] = -INFINITY;
@@ -1312,8 +1656,8 @@ int lut_kv_attention_decode_scalar(const lut_kv_cache_t * restrict cache,
                 for (int t = 0; t < page_cnt; ++t) {
                     const float *kr = cache->k_tail + (size_t)(tail_offset + t) * LUT_KV_D_HEAD;
                     float dot = 0.0f;
-                    for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq.q_perm[j] * kr[j];
-                    scores[t] = dot;
+                    for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq.q_raw_scaled[j] * kr[j];
+                    scores[t] = dot - pq.q_mu_log2;
                 }
                 for (int t = page_cnt; t < 64; ++t) scores[t] = -INFINITY;
             }
@@ -1447,15 +1791,16 @@ LUT_KV_ALWAYS_INLINE void score_k_page64_avx512(const prepared_q_t * restrict pq
 }
 
 LUT_KV_TARGET_AVX512
-static void score_k_tail_avx512(const float * restrict q_perm_scaled,
+static void score_k_tail_avx512(const float * restrict q_raw_scaled,
+                                float q_mu_log2,
                                 const float * restrict k_tail,
                                 int page_cnt,
                                 __m512 *s0, __m512 *s1, __m512 *s2, __m512 *s3) {
     float scores[64] __attribute__((aligned(64)));
-    __m512 q0 = _mm512_load_ps(q_perm_scaled +   0), q1 = _mm512_load_ps(q_perm_scaled +  16);
-    __m512 q2 = _mm512_load_ps(q_perm_scaled +  32), q3 = _mm512_load_ps(q_perm_scaled +  48);
-    __m512 q4 = _mm512_load_ps(q_perm_scaled +  64), q5 = _mm512_load_ps(q_perm_scaled +  80);
-    __m512 q6 = _mm512_load_ps(q_perm_scaled +  96), q7 = _mm512_load_ps(q_perm_scaled + 112);
+    __m512 q0 = _mm512_load_ps(q_raw_scaled +   0), q1 = _mm512_load_ps(q_raw_scaled +  16);
+    __m512 q2 = _mm512_load_ps(q_raw_scaled +  32), q3 = _mm512_load_ps(q_raw_scaled +  48);
+    __m512 q4 = _mm512_load_ps(q_raw_scaled +  64), q5 = _mm512_load_ps(q_raw_scaled +  80);
+    __m512 q6 = _mm512_load_ps(q_raw_scaled +  96), q7 = _mm512_load_ps(q_raw_scaled + 112);
 
     for (int t = 0; t < page_cnt; ++t) {
         const float *kr = k_tail + (size_t)t * 128;
@@ -1468,7 +1813,7 @@ static void score_k_tail_avx512(const float * restrict q_perm_scaled,
         a2 = _mm512_fmadd_ps(q6, _mm512_load_ps(kr +  96), a2);
         a3 = _mm512_fmadd_ps(q7, _mm512_load_ps(kr + 112), a3);
         __m512 sum = _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
-        scores[t] = _mm512_reduce_add_ps(sum);
+        scores[t] = _mm512_reduce_add_ps(sum) - q_mu_log2;
     }
     for (int t = page_cnt; t < 64; ++t) scores[t] = -INFINITY;
     *s0 = _mm512_load_ps(scores +  0);
@@ -1672,10 +2017,10 @@ static void decode_query_page_range_avx512(const lut_kv_cache_t * restrict cache
             if (__builtin_expect(p == 0 && cache->k_sink_len > 0, 0)) {
                 float s0_buf[16] __attribute__((aligned(64)));
                 _mm512_store_ps(s0_buf, s_vec[0]);
-                __m512 q0 = _mm512_load_ps(pq->q_perm +   0), q1 = _mm512_load_ps(pq->q_perm +  16);
-                __m512 q2 = _mm512_load_ps(pq->q_perm +  32), q3 = _mm512_load_ps(pq->q_perm +  48);
-                __m512 q4 = _mm512_load_ps(pq->q_perm +  64), q5 = _mm512_load_ps(pq->q_perm +  80);
-                __m512 q6 = _mm512_load_ps(pq->q_perm +  96), q7 = _mm512_load_ps(pq->q_perm + 112);
+                __m512 q0 = _mm512_load_ps(pq->q_raw_scaled +   0), q1 = _mm512_load_ps(pq->q_raw_scaled +  16);
+                __m512 q2 = _mm512_load_ps(pq->q_raw_scaled +  32), q3 = _mm512_load_ps(pq->q_raw_scaled +  48);
+                __m512 q4 = _mm512_load_ps(pq->q_raw_scaled +  64), q5 = _mm512_load_ps(pq->q_raw_scaled +  80);
+                __m512 q6 = _mm512_load_ps(pq->q_raw_scaled +  96), q7 = _mm512_load_ps(pq->q_raw_scaled + 112);
                 for (int t = 0; t < cache->k_sink_len; ++t) {
                     const float *kr = cache->k_sink + (size_t)t * LUT_KV_D_HEAD;
                     __m512 a0 = _mm512_mul_ps(q0, _mm512_load_ps(kr +   0));
@@ -1687,13 +2032,14 @@ static void decode_query_page_range_avx512(const lut_kv_cache_t * restrict cache
                     a2 = _mm512_fmadd_ps(q6, _mm512_load_ps(kr +  96), a2);
                     a3 = _mm512_fmadd_ps(q7, _mm512_load_ps(kr + 112), a3);
                     s0_buf[t] = _mm512_reduce_add_ps(
-                        _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
+                        _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3))) - pq->q_mu_log2;
                 }
                 s_vec[0] = _mm512_load_ps(s0_buf);
             }
         } else {
             int tail_offset = (p - full_k_pages) * LUT_KV_PAGE_TOKENS;
-            score_k_tail_avx512(pq->q_perm,
+            score_k_tail_avx512(pq->q_raw_scaled,
+                                pq->q_mu_log2,
                                 cache->k_tail + (size_t)tail_offset * LUT_KV_D_HEAD,
                                 page_cnt, &s_vec[0], &s_vec[1], &s_vec[2], &s_vec[3]);
         }
@@ -1964,37 +2310,85 @@ int lut_kv_attention_decode(const lut_kv_cache_t * restrict cache,
  * 6. Page-Level Pack & Paged / Split-KV Attention Primitives                 *
  * ========================================================================== */
 
-void lut_kv_center_permute_rows(const float * restrict k_src,
-                                int n_rows,
-                                const lut_kv_calib_t * restrict calib,
-                                float * restrict dst) {
-    if (!k_src || !dst || n_rows <= 0) return;
-    if (calib) {
-        center_permute_rows128(k_src, calib->mu_k, calib->perm, n_rows, dst);
-    } else {
-        memcpy(dst, k_src, (size_t)n_rows * LUT_KV_D_HEAD * sizeof(float));
-    }
-}
-
 int lut_kv_pack_k_page64(const float * restrict k_rows,
                          int count,
                          int skip_prefix,
                          const lut_kv_calib_t * restrict calib,
-                         int mse_clip_search,
                          lut_k_page64_t * restrict dst) {
     if (!k_rows || !dst || count <= 0 || count > LUT_KV_PAGE_TOKENS ||
         skip_prefix < 0 || skip_prefix > count) {
         return -1;
     }
     init_static_tables();
-    if (calib) {
-        float k_work[LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD] __attribute__((aligned(64)));
-        center_permute_rows128(k_rows, calib->mu_k, calib->perm, count, k_work);
-        pack_k_page64(k_work, count, skip_prefix, mse_clip_search, dst);
-    } else {
-        pack_k_page64(k_rows, count, skip_prefix, mse_clip_search, dst);
-    }
+    const float *mu_ptr     = calib ? calib->mu_k : NULL;
+    const float *metric_ptr = (calib && calib->has_score_metric) ? &calib->score_metric[0][0] : NULL;
+    pack_k_page64(k_rows, count, skip_prefix, mu_ptr, metric_ptr, dst);
     return 0;
+}
+
+int lut_kv_pack_k_page64_range(const float * restrict k_rows,
+                               int start_tok,
+                               int count,
+                               const lut_kv_calib_t * restrict calib,
+                               lut_k_page64_t * restrict dst) {
+    if (!k_rows || !dst || start_tok < 0 || count <= 0 ||
+        start_tok + count > LUT_KV_PAGE_TOKENS) {
+        return -1;
+    }
+    init_static_tables();
+    const float *mu_ptr     = calib ? calib->mu_k : NULL;
+    const float *metric_ptr = (calib && calib->has_score_metric) ? &calib->score_metric[0][0] : NULL;
+    pack_k_page64_slots(k_rows, start_tok, count, start_tok == 0, mu_ptr, metric_ptr, dst);
+    return 0;
+}
+
+static void encode_v_row_scalar(const float * restrict row,
+                                int mse_scale_search,
+                                uint8_t exp_out[4],
+                                uint8_t codes_out[LUT_KV_D_HEAD]) {
+    int n_deltas = mse_scale_search ? 3 : 1;
+    for (int b = 0; b < 4; ++b) {
+        const float *grp = row + b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            float a = fabsf(grp[j]);
+            if (a > amax) amax = a;
+        }
+        if (amax == 0.0f) {
+            exp_out[b] = 0u;
+            memset(codes_out + b * 32, 0, 32);
+            continue;
+        }
+        int eb_ceil = isfinite(amax)
+            ? (int)fminf(126.0f, fmaxf(-126.0f, ceilf(log2f(amax / 6.0f))))
+            : -126;
+        float best_err = FLT_MAX;
+        int best_eb = eb_ceil;
+        uint8_t best_c[32] = {0};
+        for (int d_idx = 0; d_idx < n_deltas; ++d_idx) {
+            int cand_eb = eb_ceil - d_idx;
+            if (cand_eb < -126) cand_eb = -126;
+            float sc = ldexpf(1.0f, cand_eb);
+            float inv_sc = ldexpf(1.0f, -cand_eb);
+            float err = 0.0f;
+            uint8_t cand_c[32];
+            for (int j = 0; j < 32; ++j) {
+                uint8_t c = encode_mxfp4_nibble(grp[j], inv_sc);
+                cand_c[j] = c;
+                float mag = k_mxfp4_levels[c & 7u];
+                float rec = ((c & 8u) ? -mag : mag) * sc;
+                float diff = rec - grp[j];
+                err += diff * diff;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_eb = cand_eb;
+                memcpy(best_c, cand_c, 32);
+            }
+        }
+        exp_out[b] = (uint8_t)(127 + best_eb);
+        memcpy(codes_out + b * 32, best_c, 32);
+    }
 }
 
 int lut_kv_pack_v_page64(const float * restrict v_rows,
@@ -2009,9 +2403,67 @@ int lut_kv_pack_v_page64(const float * restrict v_rows,
     return 0;
 }
 
+int lut_kv_pack_v_page64_range(const float * restrict v_rows,
+                               int start_tok,
+                               int count,
+                               int mse_scale_search,
+                               lut_v_page64_t * restrict dst) {
+    if (!v_rows || !dst || start_tok < 0 || count <= 0 ||
+        start_tok + count > LUT_KV_PAGE_TOKENS) {
+        return -1;
+    }
+    if (start_tok == 0) {
+        return lut_kv_pack_v_page64(v_rows, count, mse_scale_search, dst);
+    }
+    init_static_tables();
+#if LUT_KV_NEON_BUILD
+    const int use_neon = (!mse_scale_search && lut_kv_has_neon_dotprod());
+#endif
+    for (int idx = 0; idx < count; ++idx) {
+        const int t = start_tok + idx;
+        const int sub = t >> 5;
+        const int tr = t & 31;
+        const float *row = v_rows + (size_t)idx * LUT_KV_D_HEAD;
+        uint8_t exp_b[4];
+        uint8_t tok_codes[LUT_KV_D_HEAD];
+        int encoded = 0;
+#if LUT_KV_NEON_BUILD
+        if (use_neon) {
+            encoded = encode_v_row_nosearch_neon(row, exp_b, tok_codes);
+        }
+#endif
+        if (!encoded) {
+            encode_v_row_scalar(row, mse_scale_search, exp_b, tok_codes);
+        }
+        for (int b = 0; b < 4; ++b) {
+            dst->exp[sub][b][tr] = exp_b[b];
+        }
+        const int g4 = (tr & 15) >> 2;
+        const int k4 = tr & 3;
+        if (tr < 16) {
+            for (int dp = 0; dp < 8; ++dp) {
+                const uint8_t *src_c = tok_codes + dp * 16;
+                uint8_t *dst_vec = dst->qs[sub][dp][g4];
+                for (int c = 0; c < 16; ++c) {
+                    dst_vec[4 * c + k4] = (uint8_t)(src_c[c] & 0x0Fu);
+                }
+            }
+        } else {
+            for (int dp = 0; dp < 8; ++dp) {
+                const uint8_t *src_c = tok_codes + dp * 16;
+                uint8_t *dst_vec = dst->qs[sub][dp][g4];
+                for (int c = 0; c < 16; ++c) {
+                    uint8_t *cell = &dst_vec[4 * c + k4];
+                    *cell = (uint8_t)((*cell & 0x0Fu) | ((src_c[c] & 0x0Fu) << 4));
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int lut_kv_pack_sink_k(const float * restrict k_rows,
                        int n_sink,
-                       const lut_kv_calib_t * restrict calib,
                        float * restrict k_sink_dst) {
     if (n_sink < 0 || n_sink > LUT_KV_MAX_SINK) return -1;
     if (n_sink == 0) return 0;
@@ -2019,15 +2471,8 @@ int lut_kv_pack_sink_k(const float * restrict k_rows,
     for (int t = 0; t < n_sink; ++t) {
         const float *src_row = k_rows + (size_t)t * LUT_KV_D_HEAD;
         float       *dst_row = k_sink_dst + (size_t)t * LUT_KV_D_HEAD;
-        if (calib) {
-            for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-                uint8_t c = calib->perm[i];
-                dst_row[i] = fp16_bits_to_fp32(fp32_to_fp16_bits(src_row[c] - calib->mu_k[c]));
-            }
-        } else {
-            for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-                dst_row[i] = fp16_bits_to_fp32(fp32_to_fp16_bits(src_row[i]));
-            }
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            dst_row[i] = fp16_bits_to_fp32(fp32_to_fp16_bits(src_row[i]));
         }
     }
     return 0;
@@ -2038,7 +2483,7 @@ void lut_kv_prepare_q(const lut_kv_calib_t * restrict calib,
                       float scale,
                       lut_kv_prepared_q_t * restrict pq_out) {
     if (!q_row || !pq_out) return;
-    prepare_query_lut_raw(calib ? calib->perm : NULL, calib != NULL, q_row, scale, pq_out);
+    prepare_query_lut_raw(calib ? calib->mu_k : NULL, calib != NULL, q_row, scale, pq_out);
 }
 
 void lut_kv_partial_init(lut_kv_partial_t * restrict part) {
@@ -2056,6 +2501,7 @@ static void decode_query_paged_full_scalar(const lut_k_page64_t * restrict k_poo
                                            const lut_kv_prepared_q_t * restrict pq,
                                            int p_start,
                                            int p_end,
+                                           int total_tokens,
                                            float tau_log2,
                                            lut_kv_partial_t * restrict part,
                                            lut_kv_profile_t * restrict prof) {
@@ -2064,14 +2510,20 @@ static void decode_query_paged_full_scalar(const lut_k_page64_t * restrict k_poo
     float *acc_out    = part->acc;
 
     for (int p = p_start; p < p_end; ++p) {
+        int page_cnt = 64;
+        if (total_tokens > 0 && total_tokens - 64 * p < page_cnt) {
+            page_cnt = total_tokens - 64 * p;
+        }
+        if (page_cnt <= 0) break;
+
         int phys_p = page_table ? (int)page_table[p] : p;
         const lut_k_page64_t *kp = &k_pool[phys_p];
         float scores[64];
-        memset(scores, 0, sizeof(scores));
+        for (int t = 0; t < page_cnt; ++t) scores[t] = 0.0f;
 
         for (int b = 0; b < 4; ++b) {
             float ls = pq->lut_scale_log2[b];
-            for (int t = 0; t < 64; ++t) {
+            for (int t = 0; t < page_cnt; ++t) {
                 int slot = k_tok_byte_slot(t);
                 int sum_u = 0;
                 for (int sg = 0; sg < 8; ++sg) {
@@ -2085,32 +2537,38 @@ static void decode_query_paged_full_scalar(const lut_k_page64_t * restrict k_poo
             }
         }
         if (p == 0 && k_sink && k_sink_len > 0) {
-            for (int t = 0; t < k_sink_len; ++t) {
+            int sink_cnt = k_sink_len < page_cnt ? k_sink_len : page_cnt;
+            for (int t = 0; t < sink_cnt; ++t) {
                 const float *kr = k_sink + (size_t)t * LUT_KV_D_HEAD;
                 float dot = 0.0f;
-                for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq->q_perm[j] * kr[j];
-                scores[t] = dot;
+                for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq->q_raw_scaled[j] * kr[j];
+                scores[t] = dot - pq->q_mu_log2;
             }
         }
+        for (int t = page_cnt; t < 64; ++t) scores[t] = -INFINITY;
 
+        int cnt0 = page_cnt < 32 ? page_cnt : 32;
+        int cnt1 = page_cnt > 32 ? (page_cnt - 32) : 0;
         float p_sub0 = -INFINITY, p_sub1 = -INFINITY;
-        for (int t = 0; t < 32; ++t) if (scores[t] > p_sub0) p_sub0 = scores[t];
-        for (int t = 0; t < 32; ++t) if (scores[32 + t] > p_sub1) p_sub1 = scores[32 + t];
+        for (int t = 0; t < cnt0; ++t) if (scores[t] > p_sub0) p_sub0 = scores[t];
+        for (int t = 0; t < cnt1; ++t) if (scores[32 + t] > p_sub1) p_sub1 = scores[32 + t];
         float page_max = p_sub0 > p_sub1 ? p_sub0 : p_sub1;
+        int n_subs = (cnt1 > 0) ? 2 : 1;
 
         if (prof) prof->pages_total++;
         if (row_max > -INFINITY && (page_max - row_max) < tau_log2) {
             if (prof) {
                 prof->pages_skipped++;
-                prof->groups_total   += 2u;
-                prof->groups_skipped += 2u;
+                prof->groups_total   += (uint64_t)n_subs;
+                prof->groups_skipped += (uint64_t)n_subs;
             }
             continue;
         }
 
         const lut_v_page64_t *vp = &v_pool[phys_p];
+        int   cnt_arr[2]   = {cnt0, cnt1};
         float p_sub_arr[2] = {p_sub0, p_sub1};
-        for (int sub = 0; sub < 2; ++sub) {
+        for (int sub = 0; sub < n_subs; ++sub) {
             float p_sub = p_sub_arr[sub];
             if (prof) prof->groups_total++;
             if (!(row_max > -INFINITY)) {
@@ -2124,7 +2582,7 @@ static void decode_query_paged_full_scalar(const lut_k_page64_t * restrict k_poo
                 if (prof) prof->groups_skipped++;
                 continue;
             }
-            eval_sub32_softp_pv_scalar(scores + sub * 32, 32, p_sub, row_max,
+            eval_sub32_softp_pv_scalar(scores + sub * 32, cnt_arr[sub], p_sub, row_max,
                                        vp, sub, &denominator, acc_out);
         }
     }
@@ -2144,6 +2602,7 @@ static void decode_query_paged_full_avx512(const lut_k_page64_t * restrict k_poo
                                            const lut_kv_prepared_q_t * restrict pq,
                                            int p_start,
                                            int p_end,
+                                           int total_tokens,
                                            float tau_log2,
                                            lut_kv_partial_t * restrict part,
                                            lut_kv_profile_t * restrict prof) {
@@ -2151,6 +2610,7 @@ static void decode_query_paged_full_avx512(const lut_k_page64_t * restrict k_poo
     const __m512i lut_hi   = _mm512_load_si512(g_exp2_mxfp4_lut + 64);
     const __m512i v_s8_lut = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)k_lut_s8_twice));
     const __m512i v_0f     = _mm512_set1_epi8(0x0F);
+    const __m512  v_ninf   = _mm512_set1_ps(-INFINITY);
 
     __m512 f0 = _mm512_load_ps(part->acc +   0), f1 = _mm512_load_ps(part->acc +  16);
     __m512 f2 = _mm512_load_ps(part->acc +  32), f3 = _mm512_load_ps(part->acc +  48);
@@ -2161,6 +2621,12 @@ static void decode_query_paged_full_avx512(const lut_k_page64_t * restrict k_poo
     float denominator = part->denominator;
 
     for (int p = p_start; p < p_end; ++p) {
+        int page_cnt = 64;
+        if (total_tokens > 0 && total_tokens - 64 * p < page_cnt) {
+            page_cnt = total_tokens - 64 * p;
+        }
+        if (page_cnt <= 0) break;
+
         if (p + 2 < p_end) {
             int pf_p = page_table ? (int)page_table[p + 2] : (p + 2);
             _mm_prefetch((const char *)&k_pool[pf_p], _MM_HINT_T1);
@@ -2172,13 +2638,14 @@ static void decode_query_paged_full_avx512(const lut_k_page64_t * restrict k_poo
                               &s_vec[0], &s_vec[1], &s_vec[2], &s_vec[3]);
 
         if (__builtin_expect(p == 0 && k_sink != NULL && k_sink_len > 0, 0)) {
+            int sink_cnt = k_sink_len < page_cnt ? k_sink_len : page_cnt;
             float s0_buf[16] __attribute__((aligned(64)));
             _mm512_store_ps(s0_buf, s_vec[0]);
-            __m512 q0 = _mm512_load_ps(pq->q_perm +   0), q1 = _mm512_load_ps(pq->q_perm +  16);
-            __m512 q2 = _mm512_load_ps(pq->q_perm +  32), q3 = _mm512_load_ps(pq->q_perm +  48);
-            __m512 q4 = _mm512_load_ps(pq->q_perm +  64), q5 = _mm512_load_ps(pq->q_perm +  80);
-            __m512 q6 = _mm512_load_ps(pq->q_perm +  96), q7 = _mm512_load_ps(pq->q_perm + 112);
-            for (int t = 0; t < k_sink_len; ++t) {
+            __m512 q0 = _mm512_load_ps(pq->q_raw_scaled +   0), q1 = _mm512_load_ps(pq->q_raw_scaled +  16);
+            __m512 q2 = _mm512_load_ps(pq->q_raw_scaled +  32), q3 = _mm512_load_ps(pq->q_raw_scaled +  48);
+            __m512 q4 = _mm512_load_ps(pq->q_raw_scaled +  64), q5 = _mm512_load_ps(pq->q_raw_scaled +  80);
+            __m512 q6 = _mm512_load_ps(pq->q_raw_scaled +  96), q7 = _mm512_load_ps(pq->q_raw_scaled + 112);
+            for (int t = 0; t < sink_cnt; ++t) {
                 const float *kr = k_sink + (size_t)t * LUT_KV_D_HEAD;
                 __m512 a0 = _mm512_mul_ps(q0, _mm512_load_ps(kr +   0));
                 __m512 a1 = _mm512_mul_ps(q1, _mm512_load_ps(kr +  16));
@@ -2189,28 +2656,42 @@ static void decode_query_paged_full_avx512(const lut_k_page64_t * restrict k_poo
                 a2 = _mm512_fmadd_ps(q6, _mm512_load_ps(kr +  96), a2);
                 a3 = _mm512_fmadd_ps(q7, _mm512_load_ps(kr + 112), a3);
                 s0_buf[t] = _mm512_reduce_add_ps(
-                    _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
+                    _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3))) - pq->q_mu_log2;
             }
             s_vec[0] = _mm512_load_ps(s0_buf);
         }
 
+        int cnt_arr[2] = {page_cnt < 32 ? page_cnt : 32, page_cnt > 32 ? (page_cnt - 32) : 0};
+        if (__builtin_expect(page_cnt < 64, 0)) {
+            __mmask16 m0 = cnt_arr[0] >= 16 ? 0xFFFFu : (__mmask16)((1u << cnt_arr[0]) - 1u);
+            __mmask16 m1 = cnt_arr[0] > 16 ? (__mmask16)((1u << (cnt_arr[0] - 16)) - 1u) : 0u;
+            __mmask16 m2 = cnt_arr[1] >= 16 ? 0xFFFFu : (__mmask16)((1u << cnt_arr[1]) - 1u);
+            __mmask16 m3 = cnt_arr[1] > 16 ? (__mmask16)((1u << (cnt_arr[1] - 16)) - 1u) : 0u;
+            s_vec[0] = _mm512_mask_mov_ps(v_ninf, m0, s_vec[0]);
+            s_vec[1] = _mm512_mask_mov_ps(v_ninf, m1, s_vec[1]);
+            s_vec[2] = _mm512_mask_mov_ps(v_ninf, m2, s_vec[2]);
+            s_vec[3] = _mm512_mask_mov_ps(v_ninf, m3, s_vec[3]);
+        }
+
         float p_sub_arr[2];
         p_sub_arr[0] = hmax_ps_512(_mm512_max_ps(s_vec[0], s_vec[1]));
-        p_sub_arr[1] = hmax_ps_512(_mm512_max_ps(s_vec[2], s_vec[3]));
+        p_sub_arr[1] = cnt_arr[1] > 0 ? hmax_ps_512(_mm512_max_ps(s_vec[2], s_vec[3])) : -INFINITY;
         float page_max = p_sub_arr[0] > p_sub_arr[1] ? p_sub_arr[0] : p_sub_arr[1];
+        int n_subs = (cnt_arr[1] > 0) ? 2 : 1;
 
         if (__builtin_expect(prof != NULL, 0)) prof->pages_total++;
         if (row_max > -INFINITY && (page_max - row_max) < tau_log2) {
             if (__builtin_expect(prof != NULL, 0)) {
                 prof->pages_skipped++;
-                prof->groups_total   += 2u;
-                prof->groups_skipped += 2u;
+                prof->groups_total   += (uint64_t)n_subs;
+                prof->groups_skipped += (uint64_t)n_subs;
             }
             continue;
         }
 
         const lut_v_page64_t *vp = &v_pool[phys_p];
-        for (int sub = 0; sub < 2; ++sub) {
+        for (int sub = 0; sub < n_subs; ++sub) {
+            int valid_cnt = cnt_arr[sub];
             float p_sub = p_sub_arr[sub];
             if (__builtin_expect(prof != NULL, 0)) prof->groups_total++;
 
@@ -2230,7 +2711,11 @@ static void decode_query_paged_full_avx512(const lut_k_page64_t * restrict k_poo
                 continue;
             }
 
-            const __mmask16 m_lo = 0xFFFFu, m_hi = 0xFFFFu;
+            __mmask16 m_lo = 0xFFFFu, m_hi = 0xFFFFu;
+            if (__builtin_expect(valid_cnt < 32, 0)) {
+                m_lo = valid_cnt >= 16 ? 0xFFFFu : (__mmask16)((1u << valid_cnt) - 1u);
+                m_hi = valid_cnt > 16 ? (__mmask16)((1u << (valid_cnt - 16)) - 1u) : 0u;
+            }
             __m512 v_rmax = _mm512_set1_ps(row_max);
             __m512 u_lo   = _mm512_sub_ps(s_vec[2 * sub + 0], v_rmax);
             __m512 u_hi   = _mm512_sub_ps(s_vec[2 * sub + 1], v_rmax);
@@ -2335,6 +2820,7 @@ static void decode_paged_full_avx512_impl(const lut_k_page64_t * restrict k_pool
                                           int n_q,
                                           int p_start,
                                           int p_end,
+                                          int total_tokens,
                                           float tau_log2,
                                           lut_kv_partial_t * restrict parts,
                                           lut_kv_profile_t * restrict prof) {
@@ -2342,14 +2828,14 @@ static void decode_paged_full_avx512_impl(const lut_k_page64_t * restrict k_pool
         int q_cnt = (n_q - q_base < GQA_TILE_MAX) ? (n_q - q_base) : GQA_TILE_MAX;
         if (q_cnt == 1) {
             decode_query_paged_full_avx512(k_pool, v_pool, page_table, k_sink, k_sink_len,
-                                           &pq_arr[q_base], p_start, p_end, tau_log2,
+                                           &pq_arr[q_base], p_start, p_end, total_tokens, tau_log2,
                                            &parts[q_base], prof);
         } else {
             for (int sp = p_start; sp < p_end; sp += SUPER_PAGES) {
                 int sp_end = (sp + SUPER_PAGES < p_end) ? (sp + SUPER_PAGES) : p_end;
                 for (int q = 0; q < q_cnt; ++q) {
                     decode_query_paged_full_avx512(k_pool, v_pool, page_table, k_sink, k_sink_len,
-                                                   &pq_arr[q_base + q], sp, sp_end, tau_log2,
+                                                   &pq_arr[q_base + q], sp, sp_end, total_tokens, tau_log2,
                                                    &parts[q_base + q], prof);
                 }
             }
@@ -2359,23 +2845,24 @@ static void decode_paged_full_avx512_impl(const lut_k_page64_t * restrict k_pool
 }
 
 LUT_KV_TARGET_AVX512
-static void attend_raw_tail_avx512_impl(const float * restrict k_tail_cp,
+static void attend_raw_tail_avx512_impl(const float * restrict k_tail_raw,
                                         const float * restrict v_tail_raw,
                                         int tail_len,
                                         const lut_kv_prepared_q_t * restrict pq_arr,
                                         int n_q,
                                         lut_kv_partial_t * restrict parts) {
     for (int qi = 0; qi < n_q; ++qi) {
-        const float *qp = pq_arr[qi].q_perm;
+        const float *qp = pq_arr[qi].q_raw_scaled;
+        const float q_mu = pq_arr[qi].q_mu_log2;
         __m512 q0 = _mm512_load_ps(qp +   0), q1 = _mm512_load_ps(qp +  16);
         __m512 q2 = _mm512_load_ps(qp +  32), q3 = _mm512_load_ps(qp +  48);
         __m512 q4 = _mm512_load_ps(qp +  64), q5 = _mm512_load_ps(qp +  80);
         __m512 q6 = _mm512_load_ps(qp +  96), q7 = _mm512_load_ps(qp + 112);
 
-        float scores[LUT_KV_PAGE_TOKENS];
+        float scores[LUT_KV_DEFAULT_RESIDUAL_K];
         float tail_max = -INFINITY;
         for (int t = 0; t < tail_len; ++t) {
-            const float *kr = k_tail_cp + (size_t)t * LUT_KV_D_HEAD;
+            const float *kr = k_tail_raw + (size_t)t * LUT_KV_D_HEAD;
             __m512 a0 = _mm512_mul_ps(q0, _mm512_loadu_ps(kr +   0));
             __m512 a1 = _mm512_mul_ps(q1, _mm512_loadu_ps(kr +  16));
             __m512 a2 = _mm512_mul_ps(q2, _mm512_loadu_ps(kr +  32));
@@ -2384,7 +2871,7 @@ static void attend_raw_tail_avx512_impl(const float * restrict k_tail_cp,
             a1 = _mm512_fmadd_ps(q5, _mm512_loadu_ps(kr +  80), a1);
             a2 = _mm512_fmadd_ps(q6, _mm512_loadu_ps(kr +  96), a2);
             a3 = _mm512_fmadd_ps(q7, _mm512_loadu_ps(kr + 112), a3);
-            float s = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
+            float s = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3))) - q_mu;
             scores[t] = s;
             if (s > tail_max) tail_max = s;
         }
@@ -2437,6 +2924,55 @@ static void attend_raw_tail_avx512_impl(const float * restrict k_tail_cp,
 
 #endif /* LUT_KV_AVX512_BUILD */
 
+int lut_kv_attention_paged_range(const lut_k_page64_t * restrict k_pool,
+                                 const lut_v_page64_t * restrict v_pool,
+                                 const int32_t * restrict page_table,
+                                 const float * restrict k_sink,
+                                 int k_sink_len,
+                                 const lut_kv_prepared_q_t * restrict pq_arr,
+                                 int n_q,
+                                 int p_start,
+                                 int p_end,
+                                 int total_tokens,
+                                 float tau_log2,
+                                 lut_kv_partial_t * restrict parts,
+                                 lut_kv_profile_t * restrict prof) {
+    if (!k_pool || !v_pool || !pq_arr || !parts || n_q <= 0 ||
+        p_start < 0 || p_end < p_start || total_tokens < 0 || isnan(tau_log2) ||
+        k_sink_len < 0 || k_sink_len > LUT_KV_MAX_SINK) {
+        return -1;
+    }
+    if (total_tokens > 0) {
+        int max_end = (total_tokens + LUT_KV_PAGE_TOKENS - 1) / LUT_KV_PAGE_TOKENS;
+        if (p_end > max_end) p_end = max_end;
+    }
+    if (p_start >= p_end) return 0;
+    init_static_tables();
+#if LUT_KV_AVX512_BUILD
+    if (lut_kv_has_avx512()) {
+        decode_paged_full_avx512_impl(k_pool, v_pool, page_table, k_sink, k_sink_len,
+                                      pq_arr, n_q, p_start, p_end, total_tokens, tau_log2, parts, prof);
+        return 0;
+    }
+#elif LUT_KV_NEON_BUILD
+    if (lut_kv_has_neon_dotprod()) {
+        const neon_page_source_t source = {
+            .k = k_pool, .v = v_pool, .table = page_table,
+            .k_sink = k_sink, .sink_len = k_sink_len,
+            .packed_pages = p_end, .tokens = total_tokens
+        };
+        neon_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
+        return 0;
+    }
+#endif
+    for (int qi = 0; qi < n_q; ++qi) {
+        decode_query_paged_full_scalar(k_pool, v_pool, page_table, k_sink, k_sink_len,
+                                       &pq_arr[qi], p_start, p_end, total_tokens, tau_log2,
+                                       &parts[qi], prof);
+    }
+    return 0;
+}
+
 int lut_kv_attention_paged_full_pages(const lut_k_page64_t * restrict k_pool,
                                       const lut_v_page64_t * restrict v_pool,
                                       const int32_t * restrict page_table,
@@ -2449,69 +2985,44 @@ int lut_kv_attention_paged_full_pages(const lut_k_page64_t * restrict k_pool,
                                       float tau_log2,
                                       lut_kv_partial_t * restrict parts,
                                       lut_kv_profile_t * restrict prof) {
-    if (!k_pool || !v_pool || !pq_arr || !parts || n_q <= 0 ||
-        p_start < 0 || p_end < p_start || isnan(tau_log2) ||
-        k_sink_len < 0 || k_sink_len > LUT_KV_MAX_SINK) {
-        return -1;
-    }
-    if (p_start == p_end) return 0;
-    init_static_tables();
-#if LUT_KV_AVX512_BUILD
-    if (lut_kv_has_avx512()) {
-        decode_paged_full_avx512_impl(k_pool, v_pool, page_table, k_sink, k_sink_len,
-                                      pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
-        return 0;
-    }
-#elif LUT_KV_NEON_BUILD
-    if (lut_kv_has_neon_dotprod()) {
-        const neon_page_source_t source = {
-            .k = k_pool, .v = v_pool, .table = page_table,
-            .k_sink = k_sink, .sink_len = k_sink_len, .packed_pages = p_end
-        };
-        neon_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
-        return 0;
-    }
-#endif
-    for (int qi = 0; qi < n_q; ++qi) {
-        decode_query_paged_full_scalar(k_pool, v_pool, page_table, k_sink, k_sink_len,
-                                       &pq_arr[qi], p_start, p_end, tau_log2,
-                                       &parts[qi], prof);
-    }
-    return 0;
+    return lut_kv_attention_paged_range(k_pool, v_pool, page_table, k_sink, k_sink_len,
+                                        pq_arr, n_q, p_start, p_end, 0, tau_log2, parts, prof);
 }
 
-int lut_kv_attention_raw_tail(const float * restrict k_tail_cp,
+int lut_kv_attention_raw_tail(const float * restrict k_tail_raw,
                               const float * restrict v_tail_raw,
                               int tail_len,
                               const lut_kv_prepared_q_t * restrict pq_arr,
                               int n_q,
                               lut_kv_partial_t * restrict parts) {
-    if (!pq_arr || !parts || n_q <= 0 || tail_len < 0 || tail_len > LUT_KV_PAGE_TOKENS) {
+    if (!pq_arr || !parts || n_q <= 0 || tail_len < 0 || tail_len > LUT_KV_DEFAULT_RESIDUAL_K) {
         return -1;
     }
     if (tail_len == 0) return 0;
-    if (!k_tail_cp || !v_tail_raw) return -1;
+    if (!k_tail_raw || !v_tail_raw) return -1;
 #if LUT_KV_AVX512_BUILD
     if (lut_kv_has_avx512()) {
-        attend_raw_tail_avx512_impl(k_tail_cp, v_tail_raw, tail_len, pq_arr, n_q, parts);
+        attend_raw_tail_avx512_impl(k_tail_raw, v_tail_raw, tail_len, pq_arr, n_q, parts);
         return 0;
     }
 #elif LUT_KV_NEON_BUILD
     if (lut_kv_has_neon_dotprod()) {
-        neon_raw_tail(k_tail_cp, v_tail_raw, tail_len, pq_arr, n_q, parts);
+        neon_raw_tail(k_tail_raw, v_tail_raw, tail_len, pq_arr, n_q, parts);
         return 0;
     }
 #endif
     for (int qi = 0; qi < n_q; ++qi) {
-        const float *qp = pq_arr[qi].q_perm;
-        float scores[LUT_KV_PAGE_TOKENS];
+        const float *qp = pq_arr[qi].q_raw_scaled;
+        const float q_mu = pq_arr[qi].q_mu_log2;
+        float scores[LUT_KV_DEFAULT_RESIDUAL_K];
         float tail_max = -INFINITY;
         for (int t = 0; t < tail_len; ++t) {
-            const float *kr = k_tail_cp + (size_t)t * LUT_KV_D_HEAD;
+            const float *kr = k_tail_raw + (size_t)t * LUT_KV_D_HEAD;
             float dot = 0.0f;
             for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += qp[j] * kr[j];
-            scores[t] = dot;
-            if (dot > tail_max) tail_max = dot;
+            float s = dot - q_mu;
+            scores[t] = s;
+            if (s > tail_max) tail_max = s;
         }
         lut_kv_partial_t *part = &parts[qi];
         if (!(part->row_max > -INFINITY)) {

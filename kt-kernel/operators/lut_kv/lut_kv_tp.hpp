@@ -259,54 +259,40 @@ class LUT_KV_TP {
     local_q_head_start = local_kv_head_start * gqa_ratio;
     local_q_head_num = local_kv_head_num * gqa_ratio;
     local_threads = config.pool->config.subpool_thread_count[tp_idx];
-    sink_stride = std::max(1, config.sink_tokens);
+    subpages_per_page = config.page_size / LUT_KV_PAGE_TOKENS;
+    max_subpages = config.max_pages * subpages_per_page;
 
     layer_kv_len.assign((size_t)config.layer_num, 0);
-    layer_tail_len.assign((size_t)config.layer_num, 0);
-    layer_sink_len.assign((size_t)config.layer_num, 0);
 
     if (local_kv_head_num <= 0) {
       return;
     }
 
     const size_t total_heads = (size_t)config.layer_num * (size_t)local_kv_head_num;
-    const size_t total_pages = total_heads * (size_t)config.max_pages;
+    const size_t total_subpages = total_heads * (size_t)max_subpages;
 
-    k_pool = static_cast<lut_k_page64_t*>(kt_lut_kv::alloc_aligned64(total_pages * sizeof(lut_k_page64_t)));
-    v_pool = static_cast<lut_v_page64_t*>(kt_lut_kv::alloc_aligned64(total_pages * sizeof(lut_v_page64_t)));
-    k_sink = static_cast<float*>(
-        kt_lut_kv::alloc_aligned64(total_heads * (size_t)sink_stride * LUT_KV_D_HEAD * sizeof(float)));
-    raw_k_tail = static_cast<float*>(
-        kt_lut_kv::alloc_aligned64(total_heads * LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD * sizeof(float)));
-    raw_k_tail_cp = static_cast<float*>(
-        kt_lut_kv::alloc_aligned64(total_heads * LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD * sizeof(float)));
-    raw_v_tail = static_cast<float*>(
-        kt_lut_kv::alloc_aligned64(total_heads * LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD * sizeof(float)));
+    k_pool = static_cast<lut_k_page64_t*>(kt_lut_kv::alloc_aligned64(total_subpages * sizeof(lut_k_page64_t)));
+    v_pool = static_cast<lut_v_page64_t*>(kt_lut_kv::alloc_aligned64(total_subpages * sizeof(lut_v_page64_t)));
 
     pq_decode = static_cast<lut_kv_prepared_q_t*>(
         kt_lut_kv::alloc_aligned64((size_t)local_q_head_num * sizeof(lut_kv_prepared_q_t)));
     split_parts = static_cast<lut_kv_partial_t*>(kt_lut_kv::alloc_aligned64(
         (size_t)local_q_head_num * (size_t)kt_lut_kv::kMaxDecodeSplits * sizeof(lut_kv_partial_t)));
     seed_row_max.assign((size_t)local_q_head_num, 0.0f);
+    subpage_table_buf.assign((size_t)max_subpages, 0);
 
     calibs.resize(total_heads);
     has_calib.assign(total_heads, 0);
     for (size_t i = 0; i < total_heads; ++i) {
-      reset_calib_identity(calibs[i]);
+      lut_kv_calib_init_identity(&calibs[i]);
     }
 
-    allocated_bytes_ = total_pages * (sizeof(lut_k_page64_t) + sizeof(lut_v_page64_t)) +
-                       total_heads * (size_t)sink_stride * LUT_KV_D_HEAD * sizeof(float) +
-                       total_heads * 3u * LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD * sizeof(float);
+    allocated_bytes_ = total_subpages * (sizeof(lut_k_page64_t) + sizeof(lut_v_page64_t));
   }
 
   ~LUT_KV_TP() {
     kt_lut_kv::free_aligned64(k_pool);
     kt_lut_kv::free_aligned64(v_pool);
-    kt_lut_kv::free_aligned64(k_sink);
-    kt_lut_kv::free_aligned64(raw_k_tail);
-    kt_lut_kv::free_aligned64(raw_k_tail_cp);
-    kt_lut_kv::free_aligned64(raw_v_tail);
     kt_lut_kv::free_aligned64(pq_decode);
     kt_lut_kv::free_aligned64(split_parts);
   }
@@ -320,54 +306,69 @@ class LUT_KV_TP {
     return global_hk >= local_kv_head_start && global_hk < local_kv_head_start + local_kv_head_num;
   }
 
-  void set_calib(int layer_idx, int global_hk, const float* mu_k, const uint8_t* perm) {
+  void set_calib(int layer_idx, int global_hk, const float* mu_k, const float* q_cov) {
     if (!owns_kv_head(global_hk)) return;
     int lhk = global_hk - local_kv_head_start;
     size_t h_idx = head_index(layer_idx, lhk);
-    if (mu_k == nullptr || perm == nullptr) {
-      reset_calib_identity(calibs[h_idx]);
+    if (mu_k == nullptr && q_cov == nullptr) {
+      lut_kv_calib_init_identity(&calibs[h_idx]);
       has_calib[h_idx] = 0;
       return;
     }
-    uint8_t seen[LUT_KV_D_HEAD] = {0};
-    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-      if (perm[i] >= LUT_KV_D_HEAD || seen[perm[i]]) {
-        throw std::invalid_argument("LUT_KV_TP::set_calib: invalid permutation of 0..127");
-      }
-      seen[perm[i]] = 1;
-      calibs[h_idx].perm[i] = perm[i];
-      calibs[h_idx].inv_perm[perm[i]] = (uint8_t)i;
-      calibs[h_idx].mu_k[i] = mu_k[i];
+    if (lut_kv_calib_from_q_cov(mu_k, q_cov, &calibs[h_idx]) != 0) {
+      throw std::invalid_argument("LUT_KV_TP::set_calib: invalid or non-finite mu_k / q_cov");
     }
     has_calib[h_idx] = 1;
   }
 
-  void calibrate_layer(int layer_idx, const void* k_calib, int n_tokens, LUTKVDtype dtype) {
+  void calibrate_layer(int layer_idx, const void* k_calib, int n_tokens, LUTKVDtype dtype,
+                       const void* q_calib = nullptr, int n_q_tokens = 0,
+                       int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP) {
     if (local_kv_head_num <= 0) return;
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
-    subpool->do_work_stealing_job(local_kv_head_num, [this, layer_idx, k_calib, n_tokens, dtype](int lhk) {
+    int calib_failed = 0;
+    auto calib_fn = [this, layer_idx, k_calib, n_tokens, dtype, q_calib, n_q_tokens, calib_skip_tokens,
+                     &calib_failed](int lhk) {
       int global_hk = local_kv_head_start + lhk;
-      std::vector<float> tmp((size_t)n_tokens * LUT_KV_D_HEAD);
-      kt_lut_kv::gather_head_rows_to_f32(k_calib, config.kv_head_num, global_hk, 0, n_tokens, dtype, tmp.data());
+      std::vector<float> k_tmp((size_t)n_tokens * LUT_KV_D_HEAD);
+      kt_lut_kv::gather_head_rows_to_f32(k_calib, config.kv_head_num, global_hk, 0, n_tokens, dtype, k_tmp.data());
+
+      std::vector<float> q_tmp;
+      const float* q_ptr = nullptr;
+      int total_q_rows = 0;
+      if (q_calib != nullptr && n_q_tokens > 0) {
+        total_q_rows = n_q_tokens * gqa_ratio;
+        q_tmp.resize((size_t)total_q_rows * LUT_KV_D_HEAD);
+        for (int g = 0; g < gqa_ratio; ++g) {
+          kt_lut_kv::gather_head_rows_to_f32(
+              q_calib, config.q_head_num, global_hk * gqa_ratio + g, 0, n_q_tokens, dtype,
+              q_tmp.data() + (size_t)g * (size_t)n_q_tokens * LUT_KV_D_HEAD);
+        }
+        q_ptr = q_tmp.data();
+      }
+
       size_t h_idx = head_index(layer_idx, lhk);
-      int rc = lut_kv_calibrate_fixed4x32(tmp.data(), n_tokens, config.sink_tokens, &calibs[h_idx]);
+      int rc = lut_kv_calibrate_lutattn(k_tmp.data(), n_tokens, q_ptr, total_q_rows, calib_skip_tokens, &calibs[h_idx]);
       if (rc == 0) {
         has_calib[h_idx] = 1;
+      } else {
+        __atomic_store_n(&calib_failed, 1, __ATOMIC_RELAXED);
       }
-    });
+    };
+
+    if (local_kv_head_num > 1 && local_threads > 1) {
+      subpool->do_work_stealing_job(local_kv_head_num, calib_fn);
+    } else {
+      for (int lhk = 0; lhk < local_kv_head_num; ++lhk) calib_fn(lhk);
+    }
+    if (calib_failed) {
+      throw std::invalid_argument("LUT_KV_TP::calibrate_layer: non-finite or invalid calibration inputs");
+    }
   }
 
-  void reset_layer(int layer_idx) {
-    layer_kv_len[(size_t)layer_idx] = 0;
-    layer_tail_len[(size_t)layer_idx] = 0;
-    layer_sink_len[(size_t)layer_idx] = 0;
-  }
+  void reset_layer(int layer_idx) { layer_kv_len[(size_t)layer_idx] = 0; }
 
-  void reset_all() {
-    std::fill(layer_kv_len.begin(), layer_kv_len.end(), 0);
-    std::fill(layer_tail_len.begin(), layer_tail_len.end(), 0);
-    std::fill(layer_sink_len.begin(), layer_sink_len.end(), 0);
-  }
+  void reset_all() { std::fill(layer_kv_len.begin(), layer_kv_len.end(), 0); }
 
   int get_layer_kv_len(int layer_idx) const { return layer_kv_len[(size_t)layer_idx]; }
 
@@ -375,195 +376,68 @@ class LUT_KV_TP {
     if (new_kv_len < 0) {
       throw std::invalid_argument("LUT_KV_TP::crop_layer: new_kv_len must be >= 0");
     }
-    const int cur_len = layer_kv_len[(size_t)layer_idx];
-    if (new_kv_len >= cur_len) return;
-    if (new_kv_len == 0) {
-      reset_layer(layer_idx);
-      return;
-    }
-    const int cur_full = cur_len / LUT_KV_PAGE_TOKENS;
-    const int new_full = new_kv_len / LUT_KV_PAGE_TOKENS;
-    const int new_tail = new_kv_len % LUT_KV_PAGE_TOKENS;
-    if (new_full == cur_full && new_tail <= layer_tail_len[(size_t)layer_idx]) {
-      layer_tail_len[(size_t)layer_idx] = new_tail;
-      layer_kv_len[(size_t)layer_idx] = new_kv_len;
-      return;
-    }
-    if (new_tail == 0 && new_full <= cur_full) {
-      layer_tail_len[(size_t)layer_idx] = 0;
-      layer_sink_len[(size_t)layer_idx] = (new_full > 0) ? config.sink_tokens : 0;
-      layer_kv_len[(size_t)layer_idx] = new_kv_len;
-      return;
-    }
-    throw std::invalid_argument("LUT_KV_TP::crop_layer: cannot crop into the middle of a sealed 64-token page "
-                                "(new_kv_len=" +
-                                std::to_string(new_kv_len) + ", cur_len=" + std::to_string(cur_len) + ")");
+    if (new_kv_len >= layer_kv_len[(size_t)layer_idx]) return;
+    layer_kv_len[(size_t)layer_idx] = new_kv_len;
   }
 
   void append_kv(int layer_idx, const void* k_in, const void* v_in, int q_len, const int32_t* page_table,
                  int kv_len_before, LUTKVDtype dtype) {
     if (local_kv_head_num <= 0 || q_len <= 0) return;
 
-    if (kv_len_before == 0) {
-      layer_kv_len[(size_t)layer_idx] = 0;
-      layer_tail_len[(size_t)layer_idx] = 0;
-      layer_sink_len[(size_t)layer_idx] = 0;
-    }
-
-    const int tail0 = kv_len_before % LUT_KV_PAGE_TOKENS;
-    if (tail0 != layer_tail_len[(size_t)layer_idx]) {
-      throw std::invalid_argument("LUT_KV_TP::append_kv: kv_len_before % 64 (" + std::to_string(tail0) +
-                                  ") != cached tail_len (" + std::to_string(layer_tail_len[(size_t)layer_idx]) + ")");
-    }
-
     const int kv_len_after = kv_len_before + q_len;
-    const int n_full_after = kv_len_after / LUT_KV_PAGE_TOKENS;
-    if (n_full_after > config.max_pages) {
+    const int n_logical_pages_after = (kv_len_after + config.page_size - 1) / config.page_size;
+    if (n_logical_pages_after > config.max_pages) {
       throw std::out_of_range("LUT_KV_TP::append_kv: required pages exceed max_pages");
     }
 
-    // Fast path: single-token decode append without page seal (avoid subpool barrier for 4-head tiny copy).
-    if (q_len == 1 && tail0 < LUT_KV_PAGE_TOKENS - 1) {
-      for (int lhk = 0; lhk < local_kv_head_num; ++lhk) {
-        int global_hk = local_kv_head_start + lhk;
-        size_t h_idx = head_index(layer_idx, lhk);
-        float* rk = raw_k_head(h_idx) + (size_t)tail0 * LUT_KV_D_HEAD;
-        float* rkc = raw_k_cp_head(h_idx) + (size_t)tail0 * LUT_KV_D_HEAD;
-        float* rv = raw_v_head(h_idx) + (size_t)tail0 * LUT_KV_D_HEAD;
-        kt_lut_kv::load_row128_to_f32(k_in, (size_t)global_hk, dtype, rk);
-        kt_lut_kv::load_row128_to_f32(v_in, (size_t)global_hk, dtype, rv);
-        lut_kv_center_permute_rows(rk, 1, calib_ptr(h_idx), rkc);
+    const int sp_first = kv_len_before / LUT_KV_PAGE_TOKENS;
+    const int sp_last = (kv_len_after - 1) / LUT_KV_PAGE_TOKENS;
+    const int n_spans = sp_last - sp_first + 1;
+
+    if (page_table != nullptr) {
+      const int lp_first = sp_first / subpages_per_page;
+      const int lp_last = sp_last / subpages_per_page;
+      for (int lp = lp_first; lp <= lp_last; ++lp) {
+        (void)resolve_phys_page(page_table, lp);
       }
-      layer_tail_len[(size_t)layer_idx] = tail0 + 1;
-      layer_kv_len[(size_t)layer_idx] = kv_len_after;
-      return;
     }
 
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
-    int pos = 0;
-    int cur_t = kv_len_before;
+    const int total_tasks = local_kv_head_num * n_spans;
 
-    // Segment 1: Fill / optionally seal existing partial tail page.
-    if (tail0 > 0) {
-      const int need = LUT_KV_PAGE_TOKENS - tail0;
-      const int take = std::min(q_len, need);
-      const bool seals_page = (tail0 + take == LUT_KV_PAGE_TOKENS);
-      const int lp_seal = cur_t / LUT_KV_PAGE_TOKENS;
-      const int phys_p = seals_page ? resolve_phys_page(page_table, lp_seal) : -1;
+    auto pack_task = [this, layer_idx, k_in, v_in, page_table, kv_len_before, kv_len_after, sp_first, dtype](int tid) {
+      const int span_idx = tid / local_kv_head_num;
+      const int lhk = tid % local_kv_head_num;
+      const int global_hk = local_kv_head_start + lhk;
+      const int sp = sp_first + span_idx;
+      const int seg_start = std::max(kv_len_before, sp * LUT_KV_PAGE_TOKENS);
+      const int seg_end = std::min(kv_len_after, (sp + 1) * LUT_KV_PAGE_TOKENS);
+      const int start_tok = seg_start - sp * LUT_KV_PAGE_TOKENS;
+      const int cnt = seg_end - seg_start;
+      const int in_off = seg_start - kv_len_before;
 
-      auto seg1_fn = [this, layer_idx, k_in, v_in, tail0, take, seals_page, lp_seal, phys_p, dtype](int lhk) {
-        int global_hk = local_kv_head_start + lhk;
-        size_t h_idx = head_index(layer_idx, lhk);
-        float* rk_base = raw_k_head(h_idx);
-        float* rkc_base = raw_k_cp_head(h_idx);
-        float* rv_base = raw_v_head(h_idx);
-        kt_lut_kv::gather_head_rows_to_f32(k_in, config.kv_head_num, global_hk, 0, take, dtype,
-                                           rk_base + (size_t)tail0 * LUT_KV_D_HEAD);
-        kt_lut_kv::gather_head_rows_to_f32(v_in, config.kv_head_num, global_hk, 0, take, dtype,
-                                           rv_base + (size_t)tail0 * LUT_KV_D_HEAD);
-        const lut_kv_calib_t* cp = calib_ptr(h_idx);
-        if (seals_page) {
-          int skip_prefix = 0;
-          if (lp_seal == 0 && config.sink_tokens > 0) {
-            skip_prefix = config.sink_tokens;
-            lut_kv_pack_sink_k(rk_base, skip_prefix, cp, sink_head(h_idx));
-          }
-          lut_kv_pack_k_page64(rk_base, LUT_KV_PAGE_TOKENS, skip_prefix, cp, 0, k_page_ptr(h_idx, phys_p));
-          lut_kv_pack_v_page64(rv_base, LUT_KV_PAGE_TOKENS, 0, v_page_ptr(h_idx, phys_p));
-        } else {
-          lut_kv_center_permute_rows(rk_base + (size_t)tail0 * LUT_KV_D_HEAD, take, cp,
-                                     rkc_base + (size_t)tail0 * LUT_KV_D_HEAD);
-        }
-      };
+      const int lp = sp / subpages_per_page;
+      const int sub_off = sp % subpages_per_page;
+      const int phys_lp = page_table ? page_table[lp] : lp;
+      const int phys_sp = phys_lp * subpages_per_page + sub_off;
 
-      if (seals_page && local_kv_head_num > 1 && local_threads > 1) {
-        subpool->do_work_stealing_job(local_kv_head_num, seg1_fn);
-      } else {
-        for (int lhk = 0; lhk < local_kv_head_num; ++lhk) seg1_fn(lhk);
-      }
+      const size_t h_idx = head_index(layer_idx, lhk);
+      const lut_kv_calib_t* cp = calib_ptr(h_idx);
 
-      pos += take;
-      cur_t += take;
-      if (seals_page) {
-        layer_tail_len[(size_t)layer_idx] = 0;
-        if (lp_seal == 0) {
-          layer_sink_len[(size_t)layer_idx] = config.sink_tokens;
-        }
-      } else {
-        layer_tail_len[(size_t)layer_idx] = tail0 + take;
-      }
+      alignas(64) float page_buf[LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD];
+      kt_lut_kv::gather_head_rows_to_f32(k_in, config.kv_head_num, global_hk, in_off, cnt, dtype, page_buf);
+      lut_kv_pack_k_page64_range(page_buf, start_tok, cnt, cp, k_page_ptr(h_idx, phys_sp));
+
+      kt_lut_kv::gather_head_rows_to_f32(v_in, config.kv_head_num, global_hk, in_off, cnt, dtype, page_buf);
+      lut_kv_pack_v_page64_range(page_buf, start_tok, cnt, 0, v_page_ptr(h_idx, phys_sp));
+    };
+
+    if (total_tasks > 1 && local_threads > 1) {
+      subpool->do_work_stealing_job(total_tasks, pack_task);
+    } else {
+      for (int t = 0; t < total_tasks; ++t) pack_task(t);
     }
 
-    // Segment 2: Bulk pack aligned full 64-token pages in parallel across (local_kv_head_num * n_bulk_pages).
-    const int rem_after_seg1 = q_len - pos;
-    const int n_bulk_pages = rem_after_seg1 / LUT_KV_PAGE_TOKENS;
-    if (n_bulk_pages > 0) {
-      const int lp_start = cur_t / LUT_KV_PAGE_TOKENS;
-      // Validate page table bounds before launching parallel workers.
-      for (int dp = 0; dp < n_bulk_pages; ++dp) {
-        (void)resolve_phys_page(page_table, lp_start + dp);
-      }
-
-      const int total_tasks = local_kv_head_num * n_bulk_pages;
-      auto pack_task = [this, layer_idx, k_in, v_in, pos, lp_start, n_bulk_pages, page_table, dtype](int task_id) {
-        const int dp = task_id / local_kv_head_num;
-        const int lhk = task_id % local_kv_head_num;
-        const int global_hk = local_kv_head_start + lhk;
-        const int lp = lp_start + dp;
-        const int phys_p = page_table ? page_table[lp] : lp;
-        const int tok_off = pos + dp * LUT_KV_PAGE_TOKENS;
-        const size_t h_idx = head_index(layer_idx, lhk);
-        const lut_kv_calib_t* cp = calib_ptr(h_idx);
-
-        alignas(64) float page_buf[LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD];
-
-        kt_lut_kv::gather_head_rows_to_f32(k_in, config.kv_head_num, global_hk, tok_off, LUT_KV_PAGE_TOKENS, dtype,
-                                           page_buf);
-        int skip_prefix = 0;
-        if (lp == 0 && config.sink_tokens > 0) {
-          skip_prefix = config.sink_tokens;
-          lut_kv_pack_sink_k(page_buf, skip_prefix, cp, sink_head(h_idx));
-        }
-        lut_kv_pack_k_page64(page_buf, LUT_KV_PAGE_TOKENS, skip_prefix, cp, 0, k_page_ptr(h_idx, phys_p));
-
-        kt_lut_kv::gather_head_rows_to_f32(v_in, config.kv_head_num, global_hk, tok_off, LUT_KV_PAGE_TOKENS, dtype,
-                                           page_buf);
-        lut_kv_pack_v_page64(page_buf, LUT_KV_PAGE_TOKENS, 0, v_page_ptr(h_idx, phys_p));
-      };
-
-      if (total_tasks > 1 && local_threads > 1) {
-        subpool->do_work_stealing_job(total_tasks, pack_task);
-      } else {
-        for (int t = 0; t < total_tasks; ++t) pack_task(t);
-      }
-
-      if (lp_start == 0) {
-        layer_sink_len[(size_t)layer_idx] = config.sink_tokens;
-      }
-      pos += n_bulk_pages * LUT_KV_PAGE_TOKENS;
-      cur_t += n_bulk_pages * LUT_KV_PAGE_TOKENS;
-    }
-
-    // Segment 3: Trailing remainder (< 64 tokens) staged into raw_k_tail / raw_k_tail_cp / raw_v_tail.
-    const int rem_tail = q_len - pos;
-    if (rem_tail > 0) {
-      auto seg3_fn = [this, layer_idx, k_in, v_in, pos, rem_tail, dtype](int lhk) {
-        const int global_hk = local_kv_head_start + lhk;
-        const size_t h_idx = head_index(layer_idx, lhk);
-        float* rk = raw_k_head(h_idx);
-        float* rkc = raw_k_cp_head(h_idx);
-        float* rv = raw_v_head(h_idx);
-        kt_lut_kv::gather_head_rows_to_f32(k_in, config.kv_head_num, global_hk, pos, rem_tail, dtype, rk);
-        kt_lut_kv::gather_head_rows_to_f32(v_in, config.kv_head_num, global_hk, pos, rem_tail, dtype, rv);
-        lut_kv_center_permute_rows(rk, rem_tail, calib_ptr(h_idx), rkc);
-      };
-      if (rem_tail >= 8 && local_kv_head_num > 1 && local_threads > 1) {
-        subpool->do_work_stealing_job(local_kv_head_num, seg3_fn);
-      } else {
-        for (int lhk = 0; lhk < local_kv_head_num; ++lhk) seg3_fn(lhk);
-      }
-      layer_tail_len[(size_t)layer_idx] = rem_tail;
-    }
     layer_kv_len[(size_t)layer_idx] = kv_len_after;
   }
 
@@ -578,34 +452,23 @@ class LUT_KV_TP {
                int kv_len, float scale, float blasst_a, LUTKVDtype dtype) {
     if (local_q_head_num <= 0 || q_len <= 0 || kv_len <= 0) return;
 
-    const int n_full = kv_len / LUT_KV_PAGE_TOKENS;
-    const int tail_len = kv_len % LUT_KV_PAGE_TOKENS;
-    if (n_full > config.max_pages) {
+    const int n_logical_pages = (kv_len + config.page_size - 1) / config.page_size;
+    if (n_logical_pages > config.max_pages) {
       throw std::out_of_range("LUT_KV_TP::forward: kv_len pages exceed max_pages");
     }
-    if (page_table != nullptr && n_full > 0) {
-      for (int p = 0; p < n_full; ++p) {
-        (void)resolve_phys_page(page_table, p);
-      }
-    }
-    if (tail_len > layer_tail_len[(size_t)layer_idx]) {
-      throw std::invalid_argument("LUT_KV_TP::forward: kv_len tail (" + std::to_string(tail_len) +
-                                  ") exceeds cached raw tail (" + std::to_string(layer_tail_len[(size_t)layer_idx]) +
-                                  ")");
-    }
+    const int n_subpages = (kv_len + LUT_KV_PAGE_TOKENS - 1) / LUT_KV_PAGE_TOKENS;
+    const int32_t* sp_table = prepare_subpage_table(page_table, n_logical_pages, n_subpages);
 
     const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt((float)LUT_KV_D_HEAD));
     const float eff_blasst_a = (blasst_a >= 0.0f) ? blasst_a : config.blasst_a;
     const bool use_blasst = (eff_blasst_a > 0.0f);
     const float tau_log2 = lut_kv_blasst_log2_thresh(eff_blasst_a, kv_len);
-    const int active_sink_len = (n_full > 0) ? layer_sink_len[(size_t)layer_idx] : 0;
 
     if (q_len == 1) {
-      forward_decode(layer_idx, q_in, out, attn_lse, page_table, n_full, tail_len, active_sink_len, eff_scale,
-                     use_blasst, tau_log2, dtype);
+      forward_decode(layer_idx, q_in, out, attn_lse, sp_table, n_subpages, kv_len, eff_scale, use_blasst, tau_log2,
+                     dtype);
     } else {
-      forward_multi_q(layer_idx, q_in, out, attn_lse, q_len, page_table, n_full, tail_len, active_sink_len, eff_scale,
-                      tau_log2, dtype);
+      forward_multi_q(layer_idx, q_in, out, attn_lse, q_len, sp_table, n_subpages, kv_len, eff_scale, tau_log2, dtype);
     }
   }
 
@@ -616,14 +479,10 @@ class LUT_KV_TP {
 
   const lut_kv_calib_t* calib_ptr(size_t h_idx) const { return has_calib[h_idx] ? &calibs[h_idx] : nullptr; }
 
-  lut_k_page64_t* k_page_base(size_t h_idx) const { return k_pool + h_idx * (size_t)config.max_pages; }
-  lut_v_page64_t* v_page_base(size_t h_idx) const { return v_pool + h_idx * (size_t)config.max_pages; }
-  lut_k_page64_t* k_page_ptr(size_t h_idx, int phys_p) const { return k_page_base(h_idx) + (size_t)phys_p; }
-  lut_v_page64_t* v_page_ptr(size_t h_idx, int phys_p) const { return v_page_base(h_idx) + (size_t)phys_p; }
-  float* sink_head(size_t h_idx) const { return k_sink + h_idx * (size_t)sink_stride * LUT_KV_D_HEAD; }
-  float* raw_k_head(size_t h_idx) const { return raw_k_tail + h_idx * LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD; }
-  float* raw_k_cp_head(size_t h_idx) const { return raw_k_tail_cp + h_idx * LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD; }
-  float* raw_v_head(size_t h_idx) const { return raw_v_tail + h_idx * LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD; }
+  lut_k_page64_t* k_page_base(size_t h_idx) const { return k_pool + h_idx * (size_t)max_subpages; }
+  lut_v_page64_t* v_page_base(size_t h_idx) const { return v_pool + h_idx * (size_t)max_subpages; }
+  lut_k_page64_t* k_page_ptr(size_t h_idx, int phys_sp) const { return k_page_base(h_idx) + (size_t)phys_sp; }
+  lut_v_page64_t* v_page_ptr(size_t h_idx, int phys_sp) const { return v_page_base(h_idx) + (size_t)phys_sp; }
 
   int resolve_phys_page(const int32_t* page_table, int logical_p) const {
     int phys_p = page_table ? page_table[logical_p] : logical_p;
@@ -634,22 +493,27 @@ class LUT_KV_TP {
     return phys_p;
   }
 
-  static void reset_calib_identity(lut_kv_calib_t& c) {
-    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-      c.mu_k[i] = 0.0f;
-      c.perm[i] = (uint8_t)i;
-      c.inv_perm[i] = (uint8_t)i;
+  const int32_t* prepare_subpage_table(const int32_t* page_table, int n_logical_pages, int n_subpages) {
+    if (page_table == nullptr) return nullptr;
+    for (int lp = 0; lp < n_logical_pages; ++lp) {
+      const int phys_lp = resolve_phys_page(page_table, lp);
+      const int sp_base = lp * subpages_per_page;
+      const int phys_sp_base = phys_lp * subpages_per_page;
+      for (int s = 0; s < subpages_per_page && sp_base + s < n_subpages; ++s) {
+        subpage_table_buf[(size_t)(sp_base + s)] = (int32_t)(phys_sp_base + s);
+      }
     }
+    return subpage_table_buf.data();
   }
 
   // Restore exact uncentered natural-log LSE (`log sum exp(q·k*scale)`) when K was centered by `mu_k`.
   static float q_mu_lse_shift(const lut_kv_calib_t* cp, const float* q_f32, float scale) {
     if (cp == nullptr) return 0.0f;
-    float dot = 0.0f;
+    double dot = 0.0;
     for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-      dot += q_f32[i] * cp->mu_k[i];
+      dot += (double)q_f32[i] * (double)cp->mu_k[i];
     }
-    return dot * scale;
+    return (float)(dot * (double)scale);
   }
 
   struct DecodePlan {
@@ -788,18 +652,17 @@ class LUT_KV_TP {
     return {best_g, 1};
   }
 
-  void forward_decode(int layer_idx, const void* q_in, void* out, float* attn_lse, const int32_t* page_table,
-                      int n_full, int tail_len, int active_sink_len, float scale, bool use_blasst, float tau_log2,
-                      LUTKVDtype dtype) {
+  void forward_decode(int layer_idx, const void* q_in, void* out, float* attn_lse, const int32_t* sp_table,
+                      int n_subpages, int kv_len, float scale, bool use_blasst, float tau_log2, LUTKVDtype dtype) {
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
-    const DecodePlan plan = choose_decode_plan(n_full, use_blasst);
+    const DecodePlan plan = choose_decode_plan(n_subpages, use_blasst);
     const int q_group = plan.q_group;
     const int n_splits = plan.n_splits;
 
     if (n_splits == 1) {
       const int n_groups = local_q_head_num / q_group;
-      auto group_task = [this, layer_idx, q_in, out, attn_lse, page_table, n_full, tail_len, active_sink_len, scale,
-                         tau_log2, q_group, dtype](int gid) {
+      auto group_task = [this, layer_idx, q_in, out, attn_lse, sp_table, n_subpages, kv_len, scale, tau_log2, q_group,
+                         dtype](int gid) {
         const int lhq0 = gid * q_group;
         const int lhk = lhq0 / gqa_ratio;
         const size_t h_idx = head_index(layer_idx, lhk);
@@ -824,13 +687,9 @@ class LUT_KV_TP {
           lse_shifts[g] = (attn_lse != nullptr) ? q_mu_lse_shift(cp, q_ptr, scale) : 0.0f;
         }
 
-        if (n_full > 0) {
-          lut_kv_attention_paged_full_pages(k_page_base(h_idx), v_page_base(h_idx), page_table,
-                                            active_sink_len > 0 ? sink_head(h_idx) : nullptr, active_sink_len, pq_base,
-                                            q_group, 0, n_full, tau_log2, parts, nullptr);
-        }
-        if (tail_len > 0) {
-          lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, pq_base, q_group, parts);
+        if (n_subpages > 0) {
+          lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, pq_base, q_group,
+                                       0, n_subpages, kv_len, tau_log2, parts, nullptr);
         }
 
         for (int g = 0; g < q_group; ++g) {
@@ -880,30 +739,25 @@ class LUT_KV_TP {
       }
 
       subpool->do_work_stealing_job(
-          grouped_tasks, [this, layer_idx, page_table, n_full, tail_len, active_sink_len, tau_log2, q_group, n_groups,
-                          n_splits](int task_id) {
+          grouped_tasks,
+          [this, layer_idx, sp_table, n_subpages, kv_len, tau_log2, q_group, n_groups, n_splits](int task_id) {
             const int s = task_id / n_groups;
             const int gid = task_id % n_groups;
             const int lhq0 = gid * q_group;
             const int lhk = lhq0 / gqa_ratio;
             const size_t h_idx = head_index(layer_idx, lhk);
 
-            const int p_start = (n_full * s) / n_splits;
-            const int p_end = (n_full * (s + 1)) / n_splits;
+            const int p_start = (n_subpages * s) / n_splits;
+            const int p_end = (n_subpages * (s + 1)) / n_splits;
 
             alignas(64) lut_kv_partial_t local_parts[kt_lut_kv::kMaxDecodeQGroup];
             for (int g = 0; g < q_group; ++g) {
               lut_kv_partial_init(&local_parts[g]);
             }
             if (p_end > p_start) {
-              lut_kv_attention_paged_full_pages(k_page_base(h_idx), v_page_base(h_idx), page_table,
-                                                active_sink_len > 0 ? sink_head(h_idx) : nullptr, active_sink_len,
-                                                &pq_decode[lhq0], q_group, p_start, p_end, tau_log2, local_parts,
-                                                nullptr);
-            }
-            if (s == 0 && tail_len > 0) {
-              lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, &pq_decode[lhq0], q_group,
-                                        local_parts);
+              lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0,
+                                           &pq_decode[lhq0], q_group, p_start, p_end, kv_len, tau_log2, local_parts,
+                                           nullptr);
             }
             for (int g = 0; g < q_group; ++g) {
               split_parts[(size_t)(lhq0 + g) * (size_t)n_splits + (size_t)s] = local_parts[g];
@@ -912,9 +766,8 @@ class LUT_KV_TP {
     } else {
       const int total_tasks = local_q_head_num * n_splits;
       // BLASST mode: Page-0 Seeded Split-KV!
-      // Step 1: Prepare Q + evaluate logical Page 0 (BOS sink anchor) + raw tail to seed `seed_row_max[lhq]`.
-      auto seed_task = [this, layer_idx, q_in, page_table, tail_len, active_sink_len, scale, tau_log2, n_splits,
-                        dtype](int lhq) {
+      // Step 1: Prepare Q + evaluate logical subpage 0 to seed `seed_row_max[lhq]` (strictly causal).
+      auto seed_task = [this, layer_idx, q_in, sp_table, kv_len, scale, tau_log2, n_splits, dtype](int lhq) {
         const int global_hq = local_q_head_start + lhq;
         const int lhk = lhq / gqa_ratio;
         const size_t h_idx = head_index(layer_idx, lhk);
@@ -931,12 +784,8 @@ class LUT_KV_TP {
 
         lut_kv_partial_t* part0 = &split_parts[(size_t)lhq * (size_t)n_splits];
         lut_kv_partial_init(part0);
-        lut_kv_attention_paged_full_pages(k_page_base(h_idx), v_page_base(h_idx), page_table,
-                                          active_sink_len > 0 ? sink_head(h_idx) : nullptr, active_sink_len,
-                                          &pq_decode[lhq], 1, 0, 1, tau_log2, part0, nullptr);
-        if (tail_len > 0) {
-          lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, &pq_decode[lhq], 1, part0);
-        }
+        lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, &pq_decode[lhq], 1,
+                                     0, 1, kv_len, tau_log2, part0, nullptr);
         // Snapshot immutable row_max so Step-2 splits s > 0 read it with zero data race against split 0.
         seed_row_max[(size_t)lhq] = part0->row_max;
       };
@@ -947,10 +796,10 @@ class LUT_KV_TP {
         for (int lhq = 0; lhq < local_q_head_num; ++lhq) seed_task(lhq);
       }
 
-      // Step 2: Partition remaining pages `[1 .. n_full)` evenly across all `n_splits` splits.
-      const int rem_pages = n_full - 1;
+      // Step 2: Partition remaining subpages `[1 .. n_subpages)` evenly across all `n_splits` splits.
+      const int rem_pages = n_subpages - 1;
       subpool->do_work_stealing_job(
-          total_tasks, [this, layer_idx, page_table, rem_pages, tau_log2, n_splits](int task_id) {
+          total_tasks, [this, layer_idx, sp_table, rem_pages, kv_len, tau_log2, n_splits](int task_id) {
             const int s = task_id / local_q_head_num;
             const int lhq = task_id % local_q_head_num;
             const int lhk = lhq / gqa_ratio;
@@ -966,8 +815,8 @@ class LUT_KV_TP {
               part->denominator = 0.0f;
             }
             if (p_end > p_start) {
-              lut_kv_attention_paged_full_pages(k_page_base(h_idx), v_page_base(h_idx), page_table, nullptr, 0,
-                                                &pq_decode[lhq], 1, p_start, p_end, tau_log2, part, nullptr);
+              lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0,
+                                           &pq_decode[lhq], 1, p_start, p_end, kv_len, tau_log2, part, nullptr);
             }
           });
     }
@@ -1001,13 +850,12 @@ class LUT_KV_TP {
     }
   }
 
-  void forward_multi_q(int layer_idx, const void* q_in, void* out, float* attn_lse, int q_len,
-                       const int32_t* page_table, int n_full, int tail_len, int active_sink_len, float scale,
-                       float tau_log2, LUTKVDtype dtype) {
+  void forward_multi_q(int layer_idx, const void* q_in, void* out, float* attn_lse, int q_len, const int32_t* sp_table,
+                       int n_subpages, int kv_len, float scale, float tau_log2, LUTKVDtype dtype) {
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
 
     // Bundle GQA sibling heads (up to 4) with query-token blocking (up to 4 -> max 16 queries per scan)
-    // so 2 KV pages (13.5 KiB) stay hot in L1d across both GQA heads and consecutive query tokens.
+    // so 2 KV subpages (13.5 KiB) stay hot in L1d across both GQA heads and consecutive query tokens.
     int q_group = 1;
     for (int g = std::min(gqa_ratio, 4); g >= 1; --g) {
       if (gqa_ratio % g == 0) {
@@ -1023,7 +871,7 @@ class LUT_KV_TP {
       if ((local_q_head_num / q_group) * n_qb >= min_tasks) break;
       blk_sz = (blk_sz + 1) / 2;
     }
-    if (local_threads > 1 && n_full < kt_lut_kv::kMultiCoreSplitMinPages) {
+    if (local_threads > 1 && n_subpages < kt_lut_kv::kMultiCoreSplitMinPages) {
       int n_qb = (q_len + blk_sz - 1) / blk_sz;
       while (q_group > 1 && (local_q_head_num / q_group) * n_qb < min_tasks) {
         int next_g = 1;
@@ -1041,8 +889,8 @@ class LUT_KV_TP {
     const int n_qb = (q_len + blk_sz - 1) / blk_sz;
     const int total_tasks = n_groups * n_qb;
 
-    auto qblock_task = [this, layer_idx, q_in, out, attn_lse, q_len, page_table, n_full, tail_len, active_sink_len,
-                        scale, tau_log2, q_group, n_groups, blk_sz, dtype](int task_id) {
+    auto qblock_task = [this, layer_idx, q_in, out, attn_lse, q_len, sp_table, n_subpages, kv_len, scale, tau_log2,
+                        q_group, n_groups, blk_sz, dtype](int task_id) {
       const int qb = task_id / n_groups;
       const int gid = task_id % n_groups;
       const int lhq0 = gid * q_group;
@@ -1077,13 +925,9 @@ class LUT_KV_TP {
         }
       }
 
-      if (n_full > 0) {
-        lut_kv_attention_paged_full_pages(k_page_base(h_idx), v_page_base(h_idx), page_table,
-                                          active_sink_len > 0 ? sink_head(h_idx) : nullptr, active_sink_len, pq_arr,
-                                          n_bundle, 0, n_full, tau_log2, parts, nullptr);
-      }
-      if (tail_len > 0) {
-        lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, pq_arr, n_bundle, parts);
+      if (n_subpages > 0) {
+        lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, pq_arr, n_bundle, 0,
+                                     n_subpages, kv_len, tau_log2, parts, nullptr);
       }
 
       for (int g = 0; g < q_group; ++g) {
@@ -1123,23 +967,19 @@ class LUT_KV_TP {
   int local_q_head_start = 0;
   int local_q_head_num = 0;
   int local_threads = 1;
-  int sink_stride = 1;
+  int subpages_per_page = 2;
+  int max_subpages = 0;
   size_t allocated_bytes_ = 0;
 
   lut_k_page64_t* k_pool = nullptr;
   lut_v_page64_t* v_pool = nullptr;
-  float* k_sink = nullptr;
-  float* raw_k_tail = nullptr;
-  float* raw_k_tail_cp = nullptr;
-  float* raw_v_tail = nullptr;
 
   lut_kv_prepared_q_t* pq_decode = nullptr;
   lut_kv_partial_t* split_parts = nullptr;
   std::vector<float> seed_row_max;
+  std::vector<int32_t> subpage_table_buf;
 
   std::vector<int> layer_kv_len;
-  std::vector<int> layer_tail_len;
-  std::vector<int> layer_sink_len;
   std::vector<lut_kv_calib_t> calibs;
   std::vector<uint8_t> has_calib;
 };

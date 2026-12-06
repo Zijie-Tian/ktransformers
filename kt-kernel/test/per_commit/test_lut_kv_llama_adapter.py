@@ -60,46 +60,48 @@ def _make_cpuinfer(subpools: int = 2, threads_per: int = 4):
 
 @_cpu_mark
 def test_page_manager_allocation_crop_and_reset():
-    """Verify KTLutKVPageManager non-contiguous allocation, trim_to, and reset page reuse."""
-    pm = kt_lut_kv.KTLutKVPageManager(max_pages=8, page_size=64, shuffle_free_pool=True, seed=42)
+    """Verify KTLutKVPageManager default 128-token non-contiguous allocation, trim_to, and reset page reuse."""
+    pm = kt_lut_kv.KTLutKVPageManager(max_pages=8, shuffle_free_pool=True, seed=42)
+    assert pm.page_size == 128
     assert pm.num_used_pages == 0 and pm.num_free_pages == 8
 
-    n = pm.ensure_pages_for(200)  # ceil(200/64) = 4 pages
+    n = pm.ensure_pages_for(400)  # ceil(400/128) = 4 pages
     assert n == 4 and pm.num_used_pages == 4 and pm.num_free_pages == 4
     first_4 = pm.block_table[:4].tolist()
     assert len(set(first_4)) == 4 and all(0 <= p < 8 for p in first_4)
 
-    pm.trim_to(128)  # keep 2 pages, return 2
+    pm.trim_to(256)  # keep 2 pages, return 2
     assert pm.num_used_pages == 2 and pm.num_free_pages == 6
     assert pm.block_table[2].item() == -1 and pm.block_table[3].item() == -1
 
     pm.reset()
     assert pm.num_used_pages == 0 and pm.num_free_pages == 8
-    pm.ensure_pages_for(512)  # allocate all 8 pages
+    pm.ensure_pages_for(1024)  # allocate all 8 x 128-token pages
     all_8 = pm.block_table[:8].tolist()
     assert sorted(all_8) == list(range(8))
-    print("[page_manager] allocation, trim_to, and reset reuse PASSED")
+    print("[page_manager] 128-token allocation, trim_to, and reset reuse PASSED")
 
 
 @_cpu_mark
 def test_fused_append_and_forward_and_crop():
-    """Verify C++ `append_and_forward` matches `append_kv` + `forward` bit-for-bit, and `crop_layer` works."""
+    """Verify C++ `append_and_forward` matches `append_kv` + `forward` bit-for-bit, and arbitrary `crop_layer` works."""
     ci = _make_cpuinfer(2, 4)
     q_h, kv_h = 32, 8
     scale = 1.0 / math.sqrt(128.0)
 
-    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(2, q_h, kv_h, 16, 4, 0.0, 1, ci.backend_)
+    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(2, q_h, kv_h, 16, 0, 0.0, 1, ci.backend_)
+    assert cfg.page_size == 128
     op = kt_kernel_ext.lut_kv.TP_LUT_KV(cfg)
     pt = torch.tensor([5, 1, 9, 3, 7, 2], dtype=torch.int32).contiguous()
 
     g = torch.Generator().manual_seed(123)
-    kv_init = 126  # 1 full page + 62 tail -> next 4 decode steps cross the 128 page-seal boundary!
+    kv_init = 126  # 126 tokens -> next 4 decode steps cross the 128-token logical page boundary!
     k_all = torch.randn((kv_init + 4, kv_h, 128), generator=g, dtype=torch.bfloat16).contiguous()
     v_all = torch.randn((kv_init + 4, kv_h, 128), generator=g, dtype=torch.bfloat16).contiguous()
     q_steps = torch.randn((4, q_h, 128), generator=g, dtype=torch.bfloat16).contiguous()
 
     for layer in (0, 1):
-        op.calibrate_layer(layer, k_all[:kv_init].data_ptr(), kv_init, kt_kernel_ext.lut_kv.LUTKVDtype.BF16)
+        op.calibrate_layer(layer, k_all[:kv_init].data_ptr(), kv_init, kt_kernel_ext.lut_kv.LUTKVDtype.BF16, q_steps.data_ptr(), 4)
         op.append_kv(layer, k_all[:kv_init].data_ptr(), v_all[:kv_init].data_ptr(), kv_init, pt.data_ptr(), 0, kt_kernel_ext.lut_kv.LUTKVDtype.BF16)
 
     for step in range(4):
@@ -122,14 +124,14 @@ def test_fused_append_and_forward_and_crop():
         assert torch.equal(out_sep, out_fus), f"Fused append_and_forward diverged at step {step} (pos={pos})"
         assert op.get_layer_kv_len(0) == pos + 1 and op.get_layer_kv_len(1) == pos + 1
 
-    # Verify crop within raw tail (130 -> 129) and to page boundary (129 -> 128 -> 64)
-    op.crop_layer(1, 129)
-    assert op.get_layer_kv_len(1) == 129
-    op.crop_layer(1, 128)
-    assert op.get_layer_kv_len(1) == 128
-    op.crop_layer(1, 64)
-    assert op.get_layer_kv_len(1) == 64
-    print("[fused_decode_and_crop] bit-exact across page-seal boundary & crop PASSED")
+    # Verify arbitrary token-granularity crop (130 -> 129 -> 128 -> 64 -> 37) and post-crop forward
+    for target_len in (129, 128, 64, 37):
+        op.crop_layer(1, target_len)
+        assert op.get_layer_kv_len(1) == target_len
+        out_crop = torch.empty((1, q_h, 128), dtype=torch.bfloat16)
+        op.forward(1, q_steps[:1].data_ptr(), out_crop.data_ptr(), 0, 1, pt.data_ptr(), target_len, scale, 0.0, kt_kernel_ext.lut_kv.LUTKVDtype.BF16)
+        assert torch.isfinite(out_crop.float()).all()
+    print("[fused_decode_and_crop] bit-exact across 128-page boundary & arbitrary crop PASSED")
 
 
 def _build_mini_llama(device: str, dtype: torch.dtype):
@@ -161,7 +163,7 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
     model = _build_mini_llama(device, dtype)
     torch.manual_seed(99)
 
-    # 0. Zero-quantization exactness test (`kv_len < 64` -> pure raw tail) for BOTH 1-shot & Chunked Prefill LSE merge!
+    # 0. Short-sequence Chunked Prefill (`[0..24) + [24..48)`) + Decode check under all-quantized LUTAttn!
     prompt_short = torch.randint(10, 1000, (1, 48), device=device)
     next_tok = torch.randint(10, 1000, (1, 1), device=device)
     model.config._attn_implementation = "sdpa"
@@ -172,10 +174,10 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
 
     kt_lut_kv.enable_kt_lut_kv_attention(model)
     cache_exact = kt_lut_kv.KTLutKVCache.from_model_config(
-        model.config, max_seq_len=512, sink_tokens=4, blasst_a=0.0, enable_split_kv=1, cpuinfer=ci
+        model.config, max_seq_len=512, blasst_a=0.0, enable_split_kv=1, cpuinfer=ci, auto_calibrate_on_prefill=True
     )
     with torch.inference_mode():
-        # Chunked prefill [0..24) + [24..48) (tests exact LSE merge over raw tail!) + decode step
+        # Chunked prefill [0..24) + [24..48) (tests LSE merge over partial quantized subpage!) + decode step
         _ = model(prompt_short[:, :24], past_key_values=cache_exact, use_cache=True)
         k_pre = model(prompt_short[:, 24:], past_key_values=cache_exact, use_cache=True)
         k_dec = model(next_tok, past_key_values=cache_exact, use_cache=True)
@@ -192,11 +194,11 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
             r_dec.logits.float().cpu().reshape(1, -1),
         ).item()
     )
-    print(f"[mini_llama EXACT raw-tail {device} {str(dtype).split('.')[-1]}] chunk_lse_cos={exact_pre_cos:.6f}, dec_cos={exact_dec_cos:.6f}")
-    assert exact_pre_cos > 0.9995, f"Exact raw-tail chunked LSE merge mismatch: {exact_pre_cos}"
-    assert exact_dec_cos > 0.9995, f"Exact raw-tail decode mismatch: {exact_dec_cos}"
+    print(f"[mini_llama short-48 {device} {str(dtype).split('.')[-1]}] chunk_lse_cos={exact_pre_cos:.6f}, dec_cos={exact_dec_cos:.6f}")
+    assert exact_pre_cos > 0.96, f"Short chunked LSE merge mismatch: {exact_pre_cos}"
+    assert exact_dec_cos > 0.96, f"Short decode mismatch: {exact_dec_cos}"
 
-    # 1. Multi-page quantized test (`L = 192` = 3 sealed pages + 8 greedy decode steps via `model.generate`)
+    # 1. Multi-page quantized test (`L = 192` + 8 greedy decode steps -> 2 x 128-token logical pages)
     prompt = torch.randint(10, 1000, (1, 192), device=device)
 
     model.config._attn_implementation = "sdpa"
@@ -219,7 +221,6 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
     cache_1shot = kt_lut_kv.KTLutKVCache.from_model_config(
         model.config,
         max_seq_len=512,
-        sink_tokens=4,
         blasst_a=0.0,
         enable_split_kv=1,
         cpuinfer=ci,
@@ -250,13 +251,12 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
         ).item()
     )
     assert cache_1shot.get_seq_length(0) == 192 + 7
-    assert cache_1shot.page_manager.num_used_pages == 4
+    assert cache_1shot.page_manager.num_used_pages == 2  # ceil(199 / 128) == 2 pages
 
-    # 3. Chunked Prefill (chunk_size = 96 -> 2 chunks crossing page seal boundary) + LSE fusion + Decode
+    # 3. Chunked Prefill (chunk_size = 96 -> 2 chunks crossing 128-token page boundary) + LSE fusion + Decode
     cache_chunk = kt_lut_kv.KTLutKVCache.from_model_config(
         model.config,
         max_seq_len=512,
-        sink_tokens=4,
         blasst_a=0.0,
         enable_split_kv=1,
         cpuinfer=ci,

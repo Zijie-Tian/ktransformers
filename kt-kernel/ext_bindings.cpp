@@ -1344,11 +1344,10 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
 
   py::class_<LUTKVConfig>(lut_kv_module, "LUTKVConfig")
       .def(py::init<>())
-      .def(py::init<int, int, int, int, int, float, int, WorkerPool*>(), py::arg("layer_num"), py::arg("q_head_num"),
-           py::arg("kv_head_num"), py::arg("max_pages"),
-           py::arg("sink_tokens") = static_cast<int>(LUT_KV_DEFAULT_SINK),
+      .def(py::init<int, int, int, int, int, float, int, WorkerPool*, int>(), py::arg("layer_num"),
+           py::arg("q_head_num"), py::arg("kv_head_num"), py::arg("max_pages"), py::arg("sink_tokens") = 0,
            py::arg("blasst_a") = static_cast<float>(LUT_KV_BLASST_DISABLED), py::arg("enable_split_kv") = 1,
-           py::arg("pool") = static_cast<WorkerPool*>(nullptr))
+           py::arg("pool") = static_cast<WorkerPool*>(nullptr), py::arg("page_size") = kLUTKVDefaultPageSize)
       .def_readwrite("layer_num", &LUTKVConfig::layer_num)
       .def_readwrite("q_head_num", &LUTKVConfig::q_head_num)
       .def_readwrite("kv_head_num", &LUTKVConfig::kv_head_num)
@@ -1369,9 +1368,12 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def("active_kv_bytes", &TP_LUT_KV::active_kv_bytes, py::arg("kv_len"))
       .def("kv_bpw", &TP_LUT_KV::kv_bpw, py::arg("kv_len"))
       .def("set_calib", &TP_LUT_KV::set_calib_binding, py::arg("layer_idx"), py::arg("kv_head_idx"),
-           py::arg("mu_k_ptr"), py::arg("perm_ptr"))
+           py::arg("mu_k_ptr"), py::arg("q_cov_ptr") = static_cast<intptr_t>(0))
       .def("calibrate_layer", &TP_LUT_KV::calibrate_layer_binding, py::arg("layer_idx"), py::arg("k_calib_ptr"),
-           py::arg("n_tokens"), py::arg("dtype") = LUTKVDtype::FP32, py::call_guard<py::gil_scoped_release>())
+           py::arg("n_tokens"), py::arg("dtype") = LUTKVDtype::FP32,
+           py::arg("q_calib_ptr") = static_cast<intptr_t>(0), py::arg("n_q_tokens") = 0,
+           py::arg("calib_skip_tokens") = static_cast<int>(LUT_KV_DEFAULT_CALIB_SKIP),
+           py::call_guard<py::gil_scoped_release>())
       .def("reset_layer", &TP_LUT_KV::reset_layer, py::arg("layer_idx"))
       .def("reset_all", &TP_LUT_KV::reset_all)
       .def("get_layer_kv_len", &TP_LUT_KV::get_layer_kv_len, py::arg("layer_idx"))
