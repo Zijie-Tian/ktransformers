@@ -58,13 +58,18 @@ def _cpu_mark(fn):
     return pytest.mark.cpu(fn) if pytest is not None else fn
 
 
+def _avail_cpu_count() -> int:
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+
+
 def make_worker_pool_config(subpool_count: int, threads_per_pool: int):
     cfg = kt_kernel_ext.WorkerPoolConfig()
     nodes = available_numa_nodes()
     # Preserve multi-shard test coverage on a single NUMA node.
     cfg.subpool_count = subpool_count
     cfg.subpool_numa_map = [nodes[i % len(nodes)] for i in range(subpool_count)]
-    cfg.subpool_thread_count = [min(threads_per_pool, max(1, len(os.sched_getaffinity(0)) // subpool_count))] * subpool_count
+    cap = 6 // subpool_count if sys.platform == "darwin" else (_avail_cpu_count() // subpool_count)
+    cfg.subpool_thread_count = [min(threads_per_pool, max(1, cap))] * subpool_count
     return cfg
 
 
@@ -443,7 +448,8 @@ def test_benchmark_ignores_dtype():
     with patch.object(bench_attention, "bench_lut_kv") as run:
         for extra in ([], ["--dtype", "fp32"], ["--dtype", "arbitrary"]):
             bench_attention.main(["--backend", "lut-kv", *extra])
-            run.assert_called_once_with(min(24, len(os.sched_getaffinity(0))), False, "")
+            expected_cap = 6 if sys.platform == "darwin" else 24
+            run.assert_called_once_with(min(expected_cap, _avail_cpu_count()), False, "")
             run.reset_mock()
 
 
@@ -540,7 +546,8 @@ def test_lut_wrapper_prefill_benchmark():
 def test_adaptive_gqa_grouped_decode_plans():
     """Verify 2D (q_group, n_splits) decode across short (<2K) & long (>=2K) sequences and GQA ratios."""
     scale = 1.0 / math.sqrt(128.0)
-    many_threads = min(12, max(2, len(os.sched_getaffinity(0))))
+    max_mt = 6 if sys.platform == "darwin" else 12
+    many_threads = min(max_mt, max(2, _avail_cpu_count()))
 
     pool_1t = kt_kernel_ext.CPUInfer(make_worker_pool_config(1, 1))
     pool_mt = kt_kernel_ext.CPUInfer(make_worker_pool_config(1, many_threads))

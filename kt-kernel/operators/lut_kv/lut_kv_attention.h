@@ -118,8 +118,21 @@ typedef struct {
 /* Return 1 if current CPU supports Ice Lake AVX-512 (F/BW/DQ/VL/VBMI/VNNI/FMA). */
 int lut_kv_has_avx512(void);
 
-/* Linux AArch64 runtime check for NEON, DotProd, and scalar/vector FP16. */
+/* AArch64 runtime checks for NEON+DotProd+FP16, ARMv8.6 I8MM, and ARMv9/M4 SME2 (SVL=64B). */
 int lut_kv_has_neon_dotprod(void);
+int lut_kv_has_i8mm(void);
+int lut_kv_has_sme2(void);
+
+enum {
+    LUT_KV_BACKEND_AUTO        = 0,
+    LUT_KV_BACKEND_SCALAR      = 1,
+    LUT_KV_BACKEND_ARMV8_NEON  = 2,
+    LUT_KV_BACKEND_ARMV86_I8MM = 3,
+    LUT_KV_BACKEND_SME2        = 4
+};
+void        lut_kv_set_backend(int backend_mode);
+int         lut_kv_get_backend(void);
+const char *lut_kv_active_backend_name(void);
 
 /* Write the deterministic {-1, +1}^128 Hadamard sign vector (seed 314159 + 128). */
 void lut_kv_hadamard_sign128(float sign_out[LUT_KV_D_HEAD]);

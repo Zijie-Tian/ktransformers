@@ -15,6 +15,9 @@
  *      store-to-load forwarding stalls in `encode_64_mxfp4_weights_avx512`).
  *   4. Zero-branch hot path when `prof == NULL` (no `rdtsc` `%rax/%rdx` clobbers in inner loop).
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include "lut_kv_attention.h"
@@ -34,10 +37,14 @@
     __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vnni,fma,f16c")))
 #define LUT_KV_ALWAYS_INLINE \
     LUT_KV_TARGET_AVX512 __attribute__((always_inline)) static inline
-#elif defined(__aarch64__) && defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+#elif defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__)) && (defined(__GNUC__) || defined(__clang__))
 #include <arm_neon.h>
+#if defined(__linux__)
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #define LUT_KV_AVX512_BUILD 0
 #define LUT_KV_NEON_BUILD 1
 #if defined(__clang__)
@@ -51,6 +58,33 @@
 #ifndef LUT_KV_NEON_BUILD
 #define LUT_KV_NEON_BUILD 0
 #endif
+#ifndef LUT_KV_I8MM_BUILD
+#define LUT_KV_I8MM_BUILD 0
+#endif
+#ifndef LUT_KV_SME2_BUILD
+#define LUT_KV_SME2_BUILD 0
+#endif
+
+static int g_lut_kv_backend_mode = -1;
+
+static int get_configured_backend_mode(void) {
+    int mode = __atomic_load_n(&g_lut_kv_backend_mode, __ATOMIC_RELAXED);
+    if (__builtin_expect(mode >= 0, 1)) return mode;
+    mode = LUT_KV_BACKEND_AUTO;
+    const char *env = getenv("LUT_KV_BACKEND");
+    if (env && env[0]) {
+        if (strcmp(env, "scalar") == 0 || strcmp(env, "SCALAR") == 0) mode = LUT_KV_BACKEND_SCALAR;
+        else if (strcmp(env, "neon") == 0 || strcmp(env, "NEON") == 0) mode = LUT_KV_BACKEND_ARMV8_NEON;
+        else if (strcmp(env, "i8mm") == 0 || strcmp(env, "I8MM") == 0) mode = LUT_KV_BACKEND_ARMV86_I8MM;
+        else if (strcmp(env, "sme2") == 0 || strcmp(env, "SME2") == 0) mode = LUT_KV_BACKEND_SME2;
+    }
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&g_lut_kv_backend_mode, &expected, mode, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        return expected;
+    }
+    return mode;
+}
 
 #define LOG2_E_F 1.4426950408889634f
 #define LN2_F    0.6931471805599453f
@@ -194,12 +228,144 @@ int lut_kv_has_avx512(void) {
 #endif
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+static int apple_sysctl_flag(const char *name) {
+    int val = 0;
+    size_t sz = sizeof(val);
+    if (sysctlbyname(name, &val, &sz, NULL, 0) != 0) return -1;
+    return val;
+}
+#endif
+
 int lut_kv_has_neon_dotprod(void) {
-#if LUT_KV_NEON_BUILD
+#if LUT_KV_NEON_BUILD && defined(__linux__)
+    static int cached = -1;
+    int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(c >= 0, 1)) return c;
     const unsigned long required = HWCAP_ASIMD | HWCAP_ASIMDDP | HWCAP_FPHP | HWCAP_ASIMDHP;
-    return (getauxval(AT_HWCAP) & required) == required;
+    c = ((getauxval(AT_HWCAP) & required) == required) ? 1 : 0;
+    __atomic_store_n(&cached, c, __ATOMIC_RELAXED);
+    return c;
+#elif LUT_KV_NEON_BUILD && defined(__APPLE__)
+    static int cached = -1;
+    int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(c >= 0, 1)) return c;
+    int advsimd = apple_sysctl_flag("hw.optional.arm.AdvSIMD");
+    if (advsimd < 0) advsimd = 1;
+    int dotprod = apple_sysctl_flag("hw.optional.arm.FEAT_DotProd");
+    int fp16    = apple_sysctl_flag("hw.optional.arm.FEAT_FP16");
+    if (fp16 <= 0) fp16 = apple_sysctl_flag("hw.optional.arm.AdvSIMD_HPFPCvt");
+    if (fp16 <= 0) fp16 = apple_sysctl_flag("hw.optional.neon_fp16");
+    c = (advsimd > 0 && dotprod > 0 && fp16 > 0) ? 1 : 0;
+    __atomic_store_n(&cached, c, __ATOMIC_RELAXED);
+    return c;
 #else
     return 0;
+#endif
+}
+
+int lut_kv_has_i8mm(void) {
+#if LUT_KV_I8MM_BUILD && defined(__APPLE__) && defined(__aarch64__)
+    static int cached = -1;
+    int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(c >= 0, 1)) return c;
+    c = (lut_kv_has_neon_dotprod() && apple_sysctl_flag("hw.optional.arm.FEAT_I8MM") > 0) ? 1 : 0;
+    __atomic_store_n(&cached, c, __ATOMIC_RELAXED);
+    return c;
+#elif LUT_KV_I8MM_BUILD && defined(__linux__) && defined(__aarch64__) && defined(AT_HWCAP2) && defined(HWCAP2_I8MM)
+    static int cached = -1;
+    int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(c >= 0, 1)) return c;
+    c = (lut_kv_has_neon_dotprod() && ((getauxval(AT_HWCAP2) & HWCAP2_I8MM) != 0)) ? 1 : 0;
+    __atomic_store_n(&cached, c, __ATOMIC_RELAXED);
+    return c;
+#else
+    return 0;
+#endif
+}
+
+int lut_kv_has_sme2(void) {
+#if LUT_KV_SME2_BUILD && defined(__APPLE__) && defined(__aarch64__)
+    static int cached = -1;
+    int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(c >= 0, 1)) return c;
+    int sme  = apple_sysctl_flag("hw.optional.arm.FEAT_SME");
+    int sme2 = apple_sysctl_flag("hw.optional.arm.FEAT_SME2");
+    int svl  = apple_sysctl_flag("hw.optional.arm.sme_max_svl_b");
+    c = (lut_kv_has_neon_dotprod() && sme > 0 && sme2 > 0 && svl == 64) ? 1 : 0;
+    __atomic_store_n(&cached, c, __ATOMIC_RELAXED);
+    return c;
+#else
+    return 0;
+#endif
+}
+
+static inline int resolve_active_backend(void) {
+    int mode = get_configured_backend_mode();
+    if (__builtin_expect(mode == LUT_KV_BACKEND_AUTO, 1)) {
+        if (lut_kv_has_sme2())         return LUT_KV_BACKEND_SME2;
+        if (lut_kv_has_i8mm())         return LUT_KV_BACKEND_ARMV86_I8MM;
+        if (lut_kv_has_neon_dotprod()) return LUT_KV_BACKEND_ARMV8_NEON;
+        return LUT_KV_BACKEND_SCALAR;
+    }
+    if (mode == LUT_KV_BACKEND_SME2 && lut_kv_has_sme2())               return LUT_KV_BACKEND_SME2;
+    if (mode == LUT_KV_BACKEND_ARMV86_I8MM && lut_kv_has_i8mm())        return LUT_KV_BACKEND_ARMV86_I8MM;
+    if (mode == LUT_KV_BACKEND_ARMV8_NEON && lut_kv_has_neon_dotprod()) return LUT_KV_BACKEND_ARMV8_NEON;
+    return LUT_KV_BACKEND_SCALAR;
+}
+
+static inline int resolve_active_backend_for_call(int n_q, int n_pages, float tau_log2) {
+    int mode = get_configured_backend_mode();
+    if (__builtin_expect(mode != LUT_KV_BACKEND_AUTO, 0)) {
+        return resolve_active_backend();
+    }
+    if (n_q <= 1) {
+        if (lut_kv_has_i8mm())         return LUT_KV_BACKEND_ARMV86_I8MM;
+        if (lut_kv_has_neon_dotprod()) return LUT_KV_BACKEND_ARMV8_NEON;
+        return LUT_KV_BACKEND_SCALAR;
+    }
+    if (tau_log2 > -INFINITY) {
+        if (lut_kv_has_sme2() &&
+            ((n_pages >= 256 && n_q >= 16) ||
+             (n_pages >= 1024 && n_q >= 8) ||
+             (n_pages >= 2048 && n_q >= 4))) {
+            return LUT_KV_BACKEND_SME2;
+        }
+        if (lut_kv_has_neon_dotprod()) return LUT_KV_BACKEND_ARMV8_NEON;
+    }
+    if (n_q == 2 && lut_kv_has_neon_dotprod()) {
+        return LUT_KV_BACKEND_ARMV8_NEON;
+    }
+    if (lut_kv_has_i8mm())         return LUT_KV_BACKEND_ARMV86_I8MM;
+    if (lut_kv_has_sme2())         return LUT_KV_BACKEND_SME2;
+    if (lut_kv_has_neon_dotprod()) return LUT_KV_BACKEND_ARMV8_NEON;
+    return LUT_KV_BACKEND_SCALAR;
+}
+
+void lut_kv_set_backend(int backend_mode) {
+    if (backend_mode < LUT_KV_BACKEND_AUTO || backend_mode > LUT_KV_BACKEND_SME2) {
+        backend_mode = LUT_KV_BACKEND_AUTO;
+    }
+    __atomic_store_n(&g_lut_kv_backend_mode, backend_mode, __ATOMIC_RELAXED);
+}
+
+int lut_kv_get_backend(void) {
+    return get_configured_backend_mode();
+}
+
+const char *lut_kv_active_backend_name(void) {
+#if LUT_KV_AVX512_BUILD
+    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) return "AVX-512";
+    return "Scalar";
+#elif LUT_KV_NEON_BUILD
+    switch (resolve_active_backend()) {
+        case LUT_KV_BACKEND_SME2:        return "SME2";
+        case LUT_KV_BACKEND_ARMV86_I8MM: return "NEON+I8MM";
+        case LUT_KV_BACKEND_ARMV8_NEON:  return "NEON+DotProd";
+        default:                         return "Scalar";
+    }
+#else
+    return "Scalar";
 #endif
 }
 
@@ -2280,6 +2446,12 @@ static int lut_kv_attention_decode_avx512_impl(const lut_kv_cache_t * restrict c
 
 #elif LUT_KV_NEON_BUILD
 #include "lut_kv_neon_decode.inc"
+#if LUT_KV_I8MM_BUILD
+#include "lut_kv_i8mm_decode.inc"
+#endif
+#if LUT_KV_SME2_BUILD
+#include "lut_kv_sme2_decode.inc"
+#endif
 #endif
 
 int lut_kv_attention_decode(const lut_kv_cache_t * restrict cache,
@@ -2294,13 +2466,25 @@ int lut_kv_attention_decode(const lut_kv_cache_t * restrict cache,
     if (isnan(tau_log2)) return -1;
     init_static_tables();
 #if LUT_KV_AVX512_BUILD
-    if (lut_kv_has_avx512()) {
+    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
         return lut_kv_attention_decode_avx512_impl(
             cache, q_in, n_q, scale, tau_log2, out, prof);
     }
 #elif LUT_KV_NEON_BUILD
-    if (lut_kv_has_neon_dotprod())
-        return decode_neon(cache, q_in, n_q, scale, tau_log2, out, prof);
+    switch (resolve_active_backend_for_call(n_q, 1 + (cache->l_kv - 1) / 64, tau_log2)) {
+#if LUT_KV_SME2_BUILD
+        case LUT_KV_BACKEND_SME2:
+            return decode_sme2(cache, q_in, n_q, scale, tau_log2, out, prof);
+#endif
+#if LUT_KV_I8MM_BUILD
+        case LUT_KV_BACKEND_ARMV86_I8MM:
+            return decode_i8mm(cache, q_in, n_q, scale, tau_log2, out, prof);
+#endif
+        case LUT_KV_BACKEND_ARMV8_NEON:
+            return decode_neon(cache, q_in, n_q, scale, tau_log2, out, prof);
+        default:
+            break;
+    }
 #endif
     return lut_kv_attention_decode_scalar(
         cache, q_in, n_q, scale, blasst_threshold_scale_factor, out, prof);
@@ -2955,14 +3139,29 @@ int lut_kv_attention_paged_range(const lut_k_page64_t * restrict k_pool,
         return 0;
     }
 #elif LUT_KV_NEON_BUILD
-    if (lut_kv_has_neon_dotprod()) {
+    {
+        int active = resolve_active_backend_for_call(n_q, p_end - p_start, tau_log2);
         const neon_page_source_t source = {
             .k = k_pool, .v = v_pool, .table = page_table,
             .k_sink = k_sink, .sink_len = k_sink_len,
             .packed_pages = p_end, .tokens = total_tokens
         };
-        neon_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
-        return 0;
+#if LUT_KV_SME2_BUILD
+        if (active == LUT_KV_BACKEND_SME2) {
+            sme2_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
+            return 0;
+        }
+#endif
+#if LUT_KV_I8MM_BUILD
+        if (active == LUT_KV_BACKEND_ARMV86_I8MM) {
+            i8mm_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
+            return 0;
+        }
+#endif
+        if (active == LUT_KV_BACKEND_ARMV8_NEON) {
+            neon_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
+            return 0;
+        }
     }
 #endif
     for (int qi = 0; qi < n_q; ++qi) {

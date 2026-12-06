@@ -22,10 +22,23 @@
 #include <stdexcept>
 
 #include "hwloc.h"
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 thread_local int WorkerPool::thread_local_id = -1;
 
 namespace {
+
+inline void pin_current_thread_pcore_if_apple() {
+#ifdef __APPLE__
+  static thread_local bool qos_set = false;
+  if (!qos_set) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    qos_set = true;
+  }
+#endif
+}
 
 // Per-physical-NUMA-node worker counters used to compute the starting thread
 // index handed to each subpool. The counters are indexed by the *physical*
@@ -103,6 +116,7 @@ InNumaPool::InNumaPool(int max_thread_num, int numa_id, int threads_id_start) {
   workers_.resize(total_worker_count);
   for (int i = 1; i < total_worker_count; i++) {
     workers_[i] = std::thread(&InNumaPool::worker_thread, this, i, numa_id);
+#ifndef __APPLE__
     // set the thread name as: "numa_(numa_id)_t_(i+threads_id_start)"
     std::string thread_name = "numa_" + std::to_string(numa_id) + "_t_" + std::to_string(i + threads_id_start);
     pthread_t native_handle = workers_[i].native_handle();
@@ -138,7 +152,14 @@ InNumaPool::InNumaPool(int max_thread_num, int numa_id, int threads_id_start) {
     if (res != 0) {
       fprintf(stderr, "Failed to set thread CPU binding: %s\n", strerror(errno));
     }
+#else
+    (void)numa_obj;
+    (void)core_obj;
+    (void)cpuset;
+    (void)threads_id_start;
+#endif
   }
+  hwloc_topology_destroy(topology);
 }
 
 InNumaPool::~InNumaPool() {
@@ -222,6 +243,7 @@ void InNumaPool::do_work_stealing_job_async(int task_num, std::function<void(int
       thread_state_[i].cv.notify_one();
     }
   }
+  pin_current_thread_pcore_if_apple();
   WorkerPool::thread_local_id = 0;
   process_tasks(0);
 }
@@ -270,6 +292,7 @@ void InNumaPool::process_tasks(int thread_id) {
 }
 
 void InNumaPool::worker_thread(int thread_id, int numa_id) {
+  pin_current_thread_pcore_if_apple();
   if (numa_id >= 0) {
     set_memory_to_numa(numa_id);
   }
@@ -364,6 +387,7 @@ void NumaJobDistributor::init(std::vector<int> numa_ids, std::vector<int> thread
     workers[i] = std::thread(&NumaJobDistributor::worker_thread, this, i);
     auto this_numa = numa_ids[i];
     auto start_id = numa_threads_count[this_numa];
+#ifndef __APPLE__
     // set the thread name as: "worker_numa_(numa_id)_main_start_id(0)"
     // printf("nuam_id %d, start_id %d\n", this_numa, start_id);
     std::string thread_name = "numa_" + std::to_string(numa_ids[i]) + "_m_" + std::to_string(start_id);
@@ -399,9 +423,16 @@ void NumaJobDistributor::init(std::vector<int> numa_ids, std::vector<int> thread
     hwloc_get_thread_cpubind(topology, native_handle, cpuset, HWLOC_CPUBIND_THREAD);
     // hwloc_bitmap_foreach_begin(i_in, cpuset) { printf("Thread %d is bound to CPU %ld\n", start_id, i_in); }
     // hwloc_bitmap_foreach_end();
+#else
+    (void)start_id;
+    (void)numa_obj;
+    (void)core_obj;
+    (void)cpuset;
+#endif
 
     numa_threads_count[this_numa] += thread_count[i];
   }
+  hwloc_topology_destroy(topology);
   ready_bar->arrive_and_wait();
 }
 
@@ -475,6 +506,7 @@ void NumaJobDistributor::do_numa_job(std::function<void(int)> compute_func) {
 #endif
 
 void NumaJobDistributor::worker_thread(int subpool_idx) {
+  pin_current_thread_pcore_if_apple();
   const int64_t spin_us = get_worker_spin_us();
   auto start = std::chrono::high_resolution_clock::now();
   uint32_t spin_iters = 0;

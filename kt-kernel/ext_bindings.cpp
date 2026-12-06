@@ -1336,6 +1336,11 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
   auto lut_kv_module = m.def_submodule("lut_kv");
   lut_kv_module.def("has_avx512", [] { return lut_kv_has_avx512() != 0; });
   lut_kv_module.def("has_neon_dotprod", [] { return lut_kv_has_neon_dotprod() != 0; });
+  lut_kv_module.def("has_i8mm", [] { return lut_kv_has_i8mm() != 0; });
+  lut_kv_module.def("has_sme2", [] { return lut_kv_has_sme2() != 0; });
+  lut_kv_module.def("set_backend", &lut_kv_set_backend, py::arg("backend_mode"));
+  lut_kv_module.def("get_backend", &lut_kv_get_backend);
+  lut_kv_module.def("active_backend_name", [] { return std::string(lut_kv_active_backend_name()); });
   py::enum_<LUTKVDtype>(lut_kv_module, "LUTKVDtype")
       .value("FP32", LUTKVDtype::FP32)
       .value("FP16", LUTKVDtype::FP16)

@@ -631,7 +631,13 @@ class LUT_KV_TP {
     // reuse grouped single-split execution when n_splits == 1 (preferring >= 2 waves on multi-core).
     const int blasst_splits = choose_decode_splits(n_full, /*use_blasst=*/true);
     if (blasst_splits >= 2) {
-      return {1, blasst_splits};
+      int best_bl_g = g_max;
+      for (int g = g_max; g >= 1; --g) {
+        if (gqa_ratio % g != 0) continue;
+        best_bl_g = g;
+        if ((local_q_head_num / g) * blasst_splits >= min_mt_tasks) break;
+      }
+      return {best_bl_g, blasst_splits};
     }
     if (base_groups >= min_mt_tasks && base_util >= 0.95) {
       return {g_max, 1};
@@ -764,59 +770,79 @@ class LUT_KV_TP {
             }
           });
     } else {
-      const int total_tasks = local_q_head_num * n_splits;
-      // BLASST mode: Page-0 Seeded Split-KV!
-      // Step 1: Prepare Q + evaluate logical subpage 0 to seed `seed_row_max[lhq]` (strictly causal).
-      auto seed_task = [this, layer_idx, q_in, sp_table, kv_len, scale, tau_log2, n_splits, dtype](int lhq) {
-        const int global_hq = local_q_head_start + lhq;
-        const int lhk = lhq / gqa_ratio;
+      const int n_groups = local_q_head_num / q_group;
+      const int total_tasks = n_groups * n_splits;
+      // BLASST mode: Grouped Page-0 Seeded Split-KV!
+      // Step 1: Prepare Q + evaluate logical subpage 0 per GQA group to seed `seed_row_max[lhq]` (strictly causal).
+      auto seed_task = [this, layer_idx, q_in, sp_table, kv_len, scale, tau_log2, n_splits, q_group, dtype](int gid) {
+        const int lhq0 = gid * q_group;
+        const int lhk = lhq0 / gqa_ratio;
         const size_t h_idx = head_index(layer_idx, lhk);
+        const lut_kv_calib_t* cp = calib_ptr(h_idx);
 
+        alignas(64) lut_kv_partial_t local_parts[kt_lut_kv::kMaxDecodeQGroup];
         alignas(64) float q_f32[LUT_KV_D_HEAD];
-        const float* q_ptr;
-        if (dtype == LUTKVDtype::FP32) {
-          q_ptr = reinterpret_cast<const float*>(q_in) + (size_t)global_hq * LUT_KV_D_HEAD;
-        } else {
-          kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
-          q_ptr = q_f32;
-        }
-        lut_kv_prepare_q(calib_ptr(h_idx), q_ptr, scale, &pq_decode[lhq]);
 
-        lut_kv_partial_t* part0 = &split_parts[(size_t)lhq * (size_t)n_splits];
-        lut_kv_partial_init(part0);
-        lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, &pq_decode[lhq], 1,
-                                     0, 1, kv_len, tau_log2, part0, nullptr);
-        // Snapshot immutable row_max so Step-2 splits s > 0 read it with zero data race against split 0.
-        seed_row_max[(size_t)lhq] = part0->row_max;
+        for (int g = 0; g < q_group; ++g) {
+          const int lhq = lhq0 + g;
+          const int global_hq = local_q_head_start + lhq;
+          const float* q_ptr;
+          if (dtype == LUTKVDtype::FP32) {
+            q_ptr = reinterpret_cast<const float*>(q_in) + (size_t)global_hq * LUT_KV_D_HEAD;
+          } else {
+            kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
+            q_ptr = q_f32;
+          }
+          lut_kv_prepare_q(cp, q_ptr, scale, &pq_decode[lhq]);
+          lut_kv_partial_init(&local_parts[g]);
+        }
+
+        lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, &pq_decode[lhq0],
+                                     q_group, 0, 1, kv_len, tau_log2, local_parts, nullptr);
+        for (int g = 0; g < q_group; ++g) {
+          const int lhq = lhq0 + g;
+          split_parts[(size_t)lhq * (size_t)n_splits] = local_parts[g];
+          seed_row_max[(size_t)lhq] = local_parts[g].row_max;
+        }
       };
 
-      if (local_q_head_num >= 8 && local_threads > 1) {
-        subpool->do_work_stealing_job(local_q_head_num, seed_task);
+      if (n_groups >= 4 && local_threads > 1) {
+        subpool->do_work_stealing_job(n_groups, seed_task);
       } else {
-        for (int lhq = 0; lhq < local_q_head_num; ++lhq) seed_task(lhq);
+        for (int gid = 0; gid < n_groups; ++gid) seed_task(gid);
       }
 
       // Step 2: Partition remaining subpages `[1 .. n_subpages)` evenly across all `n_splits` splits.
       const int rem_pages = n_subpages - 1;
       subpool->do_work_stealing_job(
-          total_tasks, [this, layer_idx, sp_table, rem_pages, kv_len, tau_log2, n_splits](int task_id) {
-            const int s = task_id / local_q_head_num;
-            const int lhq = task_id % local_q_head_num;
-            const int lhk = lhq / gqa_ratio;
+          total_tasks, [this, layer_idx, sp_table, rem_pages, kv_len, tau_log2, n_splits, q_group, n_groups](int task_id) {
+            const int s = task_id / n_groups;
+            const int gid = task_id % n_groups;
+            const int lhq0 = gid * q_group;
+            const int lhk = lhq0 / gqa_ratio;
             const size_t h_idx = head_index(layer_idx, lhk);
 
             const int p_start = 1 + (rem_pages * s) / n_splits;
             const int p_end = 1 + (rem_pages * (s + 1)) / n_splits;
 
-            lut_kv_partial_t* part = &split_parts[(size_t)lhq * (size_t)n_splits + (size_t)s];
-            if (s > 0) {
-              std::memset(part->acc, 0, sizeof(part->acc));
-              part->row_max = seed_row_max[(size_t)lhq];
-              part->denominator = 0.0f;
+            alignas(64) lut_kv_partial_t local_parts[kt_lut_kv::kMaxDecodeQGroup];
+            for (int g = 0; g < q_group; ++g) {
+              const int lhq = lhq0 + g;
+              if (s == 0) {
+                local_parts[g] = split_parts[(size_t)lhq * (size_t)n_splits];
+              } else {
+                std::memset(local_parts[g].acc, 0, sizeof(local_parts[g].acc));
+                local_parts[g].row_max = seed_row_max[(size_t)lhq];
+                local_parts[g].denominator = 0.0f;
+              }
             }
             if (p_end > p_start) {
               lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0,
-                                           &pq_decode[lhq], 1, p_start, p_end, kv_len, tau_log2, part, nullptr);
+                                           &pq_decode[lhq0], q_group, p_start, p_end, kv_len, tau_log2, local_parts,
+                                           nullptr);
+            }
+            for (int g = 0; g < q_group; ++g) {
+              split_parts[(size_t)(lhq0 + g) * (size_t)n_splits + (size_t)s] = local_parts[g];
             }
           });
     }

@@ -33,6 +33,10 @@ inline void set_to_numa(int this_numa) {
 }
 
 inline void set_memory_to_numa(int this_numa) {
+#ifdef __APPLE__
+  (void)this_numa;
+  return;
+#else
   // printf("Set memory to NUMA %d\n", this_numa);
   hwloc_topology_t topology;
   hwloc_topology_init(&topology);
@@ -52,6 +56,7 @@ inline void set_memory_to_numa(int this_numa) {
   }
 
   hwloc_topology_destroy(topology);
+#endif
 }
 
 enum ThreadStatus {

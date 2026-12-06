@@ -53,7 +53,10 @@ def _make_cpuinfer(subpools: int = 2, threads_per: int = 4):
     cfg.subpool_count = subpools
     nodes = kt_lut_kv.available_numa_nodes()
     cfg.subpool_numa_map = [nodes[i % len(nodes)] for i in range(subpools)]
-    per_pool = min(threads_per, max(1, len(os.sched_getaffinity(0)) // subpools))
+    avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    if sys.platform == "darwin":
+        avail = min(avail, 6)
+    per_pool = min(threads_per, max(1, avail // subpools))
     cfg.subpool_thread_count = [per_pool] * subpools
     return kt_kernel_ext.CPUInfer(cfg)
 

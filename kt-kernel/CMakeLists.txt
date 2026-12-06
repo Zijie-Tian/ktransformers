@@ -184,6 +184,20 @@ endif()
 # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g -fsanitize=address -fno-omit-frame-pointer")
 # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g -O0")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(APPLE)
+    include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/compat/apple)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang" AND NOT DEFINED OpenMP_CXX_FLAGS)
+        find_path(_KT_OMP_INC omp.h HINTS "$ENV{CONDA_PREFIX}/include" ${CMAKE_PREFIX_PATH} "/opt/homebrew/opt/libomp/include")
+        find_library(_KT_OMP_LIB omp HINTS "$ENV{CONDA_PREFIX}/lib" ${CMAKE_PREFIX_PATH} "/opt/homebrew/opt/libomp/lib")
+        if(_KT_OMP_INC AND _KT_OMP_LIB)
+            set(OpenMP_C_FLAGS "-Xclang -fopenmp -I${_KT_OMP_INC}" CACHE STRING "" FORCE)
+            set(OpenMP_C_LIB_NAMES "omp" CACHE STRING "" FORCE)
+            set(OpenMP_CXX_FLAGS "-Xclang -fopenmp -I${_KT_OMP_INC}" CACHE STRING "" FORCE)
+            set(OpenMP_CXX_LIB_NAMES "omp" CACHE STRING "" FORCE)
+            set(OpenMP_omp_LIBRARY "${_KT_OMP_LIB}" CACHE FILEPATH "" FORCE)
+        endif()
+    endif()
+endif()
 find_package(OpenMP REQUIRED)
 message(STATUS "CMAKE_CXX_FLAGS: ${CMAKE_CXX_FLAGS}")
 
@@ -736,11 +750,15 @@ set(ALL_SOURCES ${SOURCE_DIR1} ${SOURCE_DIR2} ${SOURCE_DIR3} ${SOURCE_DIR4} ${SO
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/bf16_sumsq.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
 # LUT-KV attention relies on exact IEEE -INFINITY / NaN handling for BLASST thresholds and MXFP4 guards.
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/operators/lut_kv/lut_kv_attention.c PROPERTIES COMPILE_OPTIONS "-O3;-std=c11;-fno-fast-math")
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    # Optional DotProd/FP16 kernels carry their own target attribute. Keep the
-    # HWCAP dispatcher and scalar reference safe on baseline AArch64.
+if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE) AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    # Optional DotProd/FP16/I8MM/SME2 kernels carry their own target attribute. Keep the
+    # HWCAP/sysctl dispatcher and scalar reference safe on baseline AArch64.
     set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/operators/lut_kv/lut_kv_attention.c
-                 APPEND PROPERTY COMPILE_OPTIONS -march=armv8-a)
+                 APPEND PROPERTY COMPILE_OPTIONS -march=armv8-a -DLUT_KV_I8MM_BUILD=1)
+    if(APPLE)
+        set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/operators/lut_kv/lut_kv_attention.c
+                     APPEND PROPERTY COMPILE_OPTIONS -DLUT_KV_SME2_BUILD=1)
+    endif()
 endif()
 
 file(GLOB_RECURSE FMT_SOURCES
@@ -1008,10 +1026,14 @@ endif()
 
 
 
-find_library(NUMA_LIBRARY NAMES numa)
-if(NUMA_LIBRARY)
-    message(STATUS "NUMA library found: ${NUMA_LIBRARY} - enabling NUMA support")
-    target_link_libraries(${PROJECT_NAME} PRIVATE ${NUMA_LIBRARY})
+if(APPLE)
+    message(STATUS "macOS UMA host: skipping Linux libnuma link")
 else()
-    message(FATAL_ERROR "NUMA library not found, please install NUMA, sudo apt install libnuma-dev")
+    find_library(NUMA_LIBRARY NAMES numa)
+    if(NUMA_LIBRARY)
+        message(STATUS "NUMA library found: ${NUMA_LIBRARY} - enabling NUMA support")
+        target_link_libraries(${PROJECT_NAME} PRIVATE ${NUMA_LIBRARY})
+    else()
+        message(FATAL_ERROR "NUMA library not found, please install NUMA, sudo apt install libnuma-dev")
+    endif()
 endif()

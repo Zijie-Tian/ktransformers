@@ -37,6 +37,12 @@ except ImportError:
 sys.path.insert(1, str(KT_ROOT / "python"))
 
 
+def _available_cpus():
+    if hasattr(os, "sched_getaffinity"):
+        return sorted(os.sched_getaffinity(0))
+    return list(range(os.cpu_count() or 1))
+
+
 def make_pool_config(total_threads: int, single_node=False):
     from lut_kv import available_numa_nodes
 
@@ -552,7 +558,7 @@ def compare_decode(backends, lengths, threads, warmup, iterations, json_out, io_
     if json_out:
         path = Path(json_out)
         path.parent.mkdir(parents=True, exist_ok=True)
-        meta = dict(threads=threads, seed=123, warmup=warmup, iterations=iterations, cpu_affinity=sorted(os.sched_getaffinity(0)),
+        meta = dict(threads=threads, seed=123, warmup=warmup, iterations=iterations, cpu_affinity=_available_cpus(),
                     kt_worker_spin_us=os.environ["KT_WORKER_SPIN_US"], omp_wait_policy=os.environ.get("OMP_WAIT_POLICY"),
                     torch_version=str(torch.__version__), io_dtype=str(io_dtype), q_heads=32, kv_heads=8,
                     head_dim=128, q_len=1, rows=rows, **extension_info())
@@ -627,7 +633,7 @@ def bench_wrapper_prefill(lengths, history, threads, dtype, device, alpha, warmu
         metadata = dict(
             phase="prefill", backend="lut-kv", threads=threads, device=device, io_dtype=str(dtype),
             blasst_a=alpha, seed=123, calibration_seed=456, warmup=warmup, iterations=iterations,
-            q_heads=hq, kv_heads=hk, head_dim=d, cpu_affinity=sorted(os.sched_getaffinity(0)),
+            q_heads=hq, kv_heads=hk, head_dim=d, cpu_affinity=_available_cpus(),
             torch_version=str(torch.__version__),
             scope="update + attention_forward including KV append; fixed calibration and prefix setup excluded",
             rows=rows, **extension_info(),
@@ -657,7 +663,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (args.threads is not None and args.threads < 1) or (args.lengths and min(args.lengths) < 1):
         parser.error("threads and lengths must be positive")
-    if args.threads is not None and args.threads > len(os.sched_getaffinity(0)):
+    if args.threads is not None and args.threads > len(_available_cpus()):
         parser.error("--threads exceeds the CPUs available to this process")
     if args.phase == "prefill":
         if args.backend != "lut-kv" or args.scaling or args.dtype is not None:
@@ -678,7 +684,8 @@ def main(argv=None):
     if args.device != "cpu" or args.history_length != 0 or args.blasst_a != 0:
         parser.error("--device cuda, --history-length and --blasst-a apply to wrapper prefill")
     if args.backend == "lut-kv" and args.lengths is None and args.iterations is None and args.warmup is None and args.io_dtype is None:
-        bench_lut_kv(args.threads or min(24, len(os.sched_getaffinity(0))), args.scaling, args.json_out)
+        default_cap = 6 if sys.platform == "darwin" else 24
+        bench_lut_kv(args.threads or min(default_cap, len(_available_cpus())), args.scaling, args.json_out)
         return
     if args.scaling:
         parser.error("--scaling applies to the standalone LUT-KV sweep")
