@@ -477,6 +477,56 @@ def test_lut_wrapper_prefill_benchmark():
             assert result["extension"] == os.path.realpath(kt_kernel_ext.__file__)
 
 
+@_cpu_mark
+def test_adaptive_gqa_grouped_decode_plans():
+    """Verify 2D (q_group, n_splits) decode across short (<2K) & long (>=2K) sequences and GQA ratios."""
+    scale = 1.0 / math.sqrt(128.0)
+    many_threads = min(12, max(2, len(os.sched_getaffinity(0))))
+
+    pool_1t = kt_kernel_ext.CPUInfer(make_worker_pool_config(1, 1))
+    pool_mt = kt_kernel_ext.CPUInfer(make_worker_pool_config(1, many_threads))
+
+    # Test both 4:1 GQA (Llama-8B) and 12:1 GQA (divisor g_max=6 <= 8, must never straddle KV heads)
+    for q_head_num, kv_head_num in ((32, 8), (24, 2)):
+        for kv_len in (677, 8349):  # 677 (< 8K GQA-subdivided branch) and 8349 (>= 8K GQA-grouped Split-KV branch)
+            max_pages = 160
+            g = torch.Generator(device="cpu").manual_seed(900 + kv_len + q_head_num)
+            page_table = torch.randperm(max_pages, generator=g, dtype=torch.int32).contiguous()
+            q, k, v = make_realistic_qkv(1, kv_len, q_head_num, kv_head_num, seed=500 + kv_len)
+            ref_out, _ = reference_attention_f32(q, k, v, scale)
+
+            op_1t = lut_kv.TP_LUT_KV(lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, max_pages, 4, 0.0, 1, pool_1t.backend_))
+            op_mt_ns = lut_kv.TP_LUT_KV(lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, max_pages, 4, 0.0, 0, pool_mt.backend_))
+            op_mt_sp = lut_kv.TP_LUT_KV(lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, max_pages, 4, 0.0, 1, pool_mt.backend_))
+
+            for op in (op_1t, op_mt_ns, op_mt_sp):
+                op.calibrate_layer(0, k.data_ptr(), min(kv_len, 2048), lut_kv.LUTKVDtype.FP32)
+                op.append_kv(0, k.data_ptr(), v.data_ptr(), kv_len, page_table.data_ptr(), 0, lut_kv.LUTKVDtype.FP32)
+
+            for blasst_a in (0.0, 1.0):
+                out_1t = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+                out_ns = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+                out_sp = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+                lse_1t = torch.empty((1, q_head_num), dtype=torch.float32)
+                lse_ns = torch.empty((1, q_head_num), dtype=torch.float32)
+                lse_sp = torch.empty((1, q_head_num), dtype=torch.float32)
+
+                op_1t.forward(0, q.data_ptr(), out_1t.data_ptr(), lse_1t.data_ptr(), 1, page_table.data_ptr(), kv_len, scale, blasst_a, lut_kv.LUTKVDtype.FP32)
+                op_mt_ns.forward(0, q.data_ptr(), out_ns.data_ptr(), lse_ns.data_ptr(), 1, page_table.data_ptr(), kv_len, scale, blasst_a, lut_kv.LUTKVDtype.FP32)
+                op_mt_sp.forward(0, q.data_ptr(), out_sp.data_ptr(), lse_sp.data_ptr(), 1, page_table.data_ptr(), kv_len, scale, blasst_a, lut_kv.LUTKVDtype.FP32)
+
+                # Single-split paths (1T grouped vs MT nosplit subdivided) must be identical within FP rounding
+                assert float(torch.max(torch.abs(out_1t - out_ns))) < 1e-6
+                assert float(torch.max(torch.abs(lse_1t - lse_ns))) < 1e-6
+
+                # Multi-split vs 1T grouped
+                cos_sp, _ = cosine_and_rel_l2(out_sp, out_1t)
+                cos_ref, _ = cosine_and_rel_l2(out_sp, ref_out)
+                assert cos_sp > 0.999, f"Grouped Split-KV drifted: {cos_sp}"
+                assert float(torch.max(torch.abs(lse_sp - lse_1t))) < 0.05
+                assert cos_ref > (0.94 if blasst_a > 0 else 0.96), f"Low ref cosine: {cos_ref}"
+
+
 if __name__ == "__main__":
     print("=" * 72)
     print("KT-Kernel LUT-KV Attention Accuracy & Integration Test Suite")
@@ -487,6 +537,7 @@ if __name__ == "__main__":
         test_lut_wrapper_prefill_benchmark,
         test_bulk_vs_incremental_exact_equivalence,
         test_shuffled_page_table_and_split_kv,
+        test_adaptive_gqa_grouped_decode_plans,
         test_all_io_dtypes_fp32_fp16_bf16,
         test_async_cpuinfer_submit_and_sync,
         test_edge_lengths_and_memory_bpw,

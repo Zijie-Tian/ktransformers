@@ -781,15 +781,26 @@ class KTLutKVCache(Cache):
             local_mask = None
             if attention_mask is not None and attention_mask.ndim == 4:
                 local_mask = attention_mask[:, :, -q_len:, :q_len]
-            attn_out = F.scaled_dot_product_attention(
-                query,
-                k_rep,
-                v_rep,
-                attn_mask=local_mask,
-                dropout_p=0.0,
-                scale=scale,
-                is_causal=(local_mask is None),
-            )
+            if not is_cuda and dtype in (torch.float16, torch.bfloat16) and local_mask is None:
+                # Avoid emulated half-precision CPU SDPA fallback (~15-20x slower on ARM64/non-AMX CPUs).
+                attn_out = F.scaled_dot_product_attention(
+                    query.float(),
+                    k_rep.float(),
+                    v_rep.float(),
+                    dropout_p=0.0,
+                    scale=scale,
+                    is_causal=True,
+                ).to(dtype=dtype)
+            else:
+                attn_out = F.scaled_dot_product_attention(
+                    query,
+                    k_rep,
+                    v_rep,
+                    attn_mask=local_mask,
+                    dropout_p=0.0,
+                    scale=scale,
+                    is_causal=(local_mask is None),
+                )
             attn_out = attn_out.transpose(1, 2).contiguous()  # [1, q_len, H_q, 128]
             t1 = time.perf_counter() if self.record_timing else 0.0
 
@@ -836,15 +847,34 @@ class KTLutKVCache(Cache):
         n_rep = self.q_head_num // self.kv_head_num
         k_rep = _repeat_kv(key, n_rep)    # [1, H_q, q_len, 128]
         v_rep = _repeat_kv(value, n_rep)  # [1, H_q, q_len, 128]
-        scores_local = torch.matmul(query.float(), k_rep.float().transpose(-1, -2)) * scale  # [1, H_q, q_len, q_len]
-        causal_tri = torch.triu(
-            torch.ones((q_len, q_len), device=device, dtype=torch.bool),
-            diagonal=1,
-        )
-        scores_local = scores_local.masked_fill(causal_tri, float("-inf"))
-        lse_local = torch.logsumexp(scores_local, dim=-1)[0].transpose(0, 1)  # [q_len, H_q] float32
-        probs_local = torch.softmax(scores_local, dim=-1)
-        out_local = torch.matmul(probs_local, v_rep.float())[0].transpose(0, 1)  # [q_len, H_q, 128] float32
+        used_cpu_flash = False
+        if not is_cuda and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention_for_cpu"):
+            try:
+                out_f32, lse_f32 = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(
+                    query.float(),
+                    k_rep.float(),
+                    v_rep.float(),
+                    0.0,
+                    True,
+                    attn_mask=None,
+                    scale=scale,
+                )
+                lse_local = lse_f32[0].transpose(0, 1)  # [q_len, H_q] float32
+                out_local = out_f32[0].transpose(0, 1)  # [q_len, H_q, 128] float32
+                used_cpu_flash = True
+            except Exception:
+                used_cpu_flash = False
+
+        if not used_cpu_flash:
+            scores_local = torch.matmul(query.float(), k_rep.float().transpose(-1, -2)) * scale  # [1, H_q, q_len, q_len]
+            causal_tri = torch.triu(
+                torch.ones((q_len, q_len), device=device, dtype=torch.bool),
+                diagonal=1,
+            )
+            scores_local = scores_local.masked_fill(causal_tri, float("-inf"))
+            lse_local = torch.logsumexp(scores_local, dim=-1)[0].transpose(0, 1)  # [q_len, H_q] float32
+            probs_local = torch.softmax(scores_local, dim=-1)
+            out_local = torch.matmul(probs_local, v_rep.float())[0].transpose(0, 1)  # [q_len, H_q, 128] float32
 
         # Online-Softmax LSE merge on compute device
         out_hist_dev = out_hist_cpu.to(device=device, non_blocking=False) if is_cuda else out_hist_cpu

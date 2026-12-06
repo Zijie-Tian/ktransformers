@@ -23,6 +23,10 @@
 namespace kt_lut_kv {
 
 constexpr int kMaxDecodeSplits = 16;
+constexpr int kMaxDecodeQGroup = 8;
+// Multi-core aggregate L2/L3 cache holds <=4K contexts (~3.4 MiB across 8 KV heads);
+// switch multi-core decode from GQA subdivision to GQA-grouped Split-KV at >=8K (128 pages).
+constexpr int kMultiCoreSplitMinPages = 128;
 
 inline void* alloc_aligned64(size_t bytes) {
   if (bytes == 0) return nullptr;
@@ -648,18 +652,31 @@ class LUT_KV_TP {
     return dot * scale;
   }
 
+  struct DecodePlan {
+    int q_group;
+    int n_splits;
+  };
+
+  int max_valid_q_group() const {
+    const int limit = std::min(gqa_ratio, kt_lut_kv::kMaxDecodeQGroup);
+    for (int g = limit; g >= 1; --g) {
+      if (gqa_ratio % g == 0) return g;
+    }
+    return 1;
+  }
+
+  double calc_wave_util(int tasks) const {
+    if (tasks <= 0 || local_threads <= 0) return 1.0;
+    const int waves = (tasks + local_threads - 1) / local_threads;
+    return (double)tasks / (double)(waves * local_threads);
+  }
+
   int choose_decode_splits(int n_full, bool use_blasst) const {
     if (!config.enable_split_kv || local_threads <= 1 || local_q_head_num <= 0) return 1;
     const int min_pages_total = use_blasst ? 32 : 16;
     if (n_full < min_pages_total) return 1;
 
-    auto calc_util = [this](int s) -> double {
-      int tasks = local_q_head_num * s;
-      int waves = (tasks + local_threads - 1) / local_threads;
-      return (double)tasks / (double)(waves * local_threads);
-    };
-
-    const double base_util = calc_util(1);
+    const double base_util = calc_wave_util(local_q_head_num);
     if (base_util >= 0.95) return 1;
 
     const int usable_pages = use_blasst ? (n_full - 1) : n_full;
@@ -674,7 +691,7 @@ class LUT_KV_TP {
     const double min_gain = (use_blasst && n_full < 128) ? 0.15 : 0.10;
 
     for (int s = 2; s <= max_s; ++s) {
-      double u = calc_util(s);
+      double u = calc_wave_util(local_q_head_num * s);
       if (u > best_util + 1e-6) {
         best_util = u;
         best_s = s;
@@ -688,70 +705,165 @@ class LUT_KV_TP {
     return 1;
   }
 
+  DecodePlan choose_decode_plan(int n_full, bool use_blasst) const {
+    const int g_max = max_valid_q_group();
+    if (local_q_head_num <= 0 || local_threads <= 1) {
+      return {g_max, 1};
+    }
+
+    // In multi-thread work-stealing, having multiple waves of tasks absorbs worker wakeup
+    // jitter and caller-core overlap (4 waves for <=1K sub-150us calls, 2 waves otherwise).
+    const int min_mt_tasks = (n_full <= 16 ? 4 : 2) * local_threads;
+    const int base_groups = local_q_head_num / g_max;
+    const double base_util = calc_wave_util(base_groups);
+
+    if (!use_blasst) {
+      if (base_groups >= min_mt_tasks && base_util >= 0.95) {
+        return {g_max, 1};
+      }
+
+      // Design 1 (Long sequence >= 8K tokens / 128 pages where KV exceeds multi-core L2/L3):
+      // keep full GQA group fused in L1d and split along KV pages to provide >= 2 balanced waves.
+      if (config.enable_split_kv && n_full >= kt_lut_kv::kMultiCoreSplitMinPages) {
+        const int min_pages_per_split = 8;
+        const int max_s = std::min(kt_lut_kv::kMaxDecodeSplits, std::max(1, n_full / min_pages_per_split));
+        int best_s = 1;
+        double best_score = (base_groups >= min_mt_tasks) ? base_util : -1.0;
+        for (int s = 2; s <= max_s; ++s) {
+          const int tasks = base_groups * s;
+          const double u = calc_wave_util(tasks);
+          const double score = (tasks >= min_mt_tasks) ? u : (u - 0.25);
+          if (score > best_score + 1e-6) {
+            best_score = score;
+            best_s = s;
+            if (tasks >= min_mt_tasks && u >= 0.98) break;
+          }
+        }
+        if (best_s > 1 && (base_groups < min_mt_tasks || (best_score - base_util) >= 0.10)) {
+          return {g_max, best_s};
+        }
+      }
+
+      // Design 2 (Short/medium sequence < 8K tokens where KV fits in multi-core L2/L3, or when
+      // Split-KV is disabled): keep n_splits = 1 and subdivide q_group along GQA divisors until
+      // tasks >= 2 * local_threads with high wave utilization.
+      int best_g = g_max;
+      double best_score = (base_groups >= min_mt_tasks) ? base_util : (base_util - 0.25);
+      for (int g = g_max - 1; g >= 1; --g) {
+        if (gqa_ratio % g != 0) continue;
+        const int tasks = local_q_head_num / g;
+        const double u = calc_wave_util(tasks);
+        const double score = (tasks >= min_mt_tasks) ? u : (u - 0.25);
+        if (score > best_score + 0.02) {
+          best_score = score;
+          best_g = g;
+          if (tasks >= min_mt_tasks && u >= 0.98) break;
+        }
+      }
+      return {best_g, 1};
+    }
+
+    // BLASST mode: keep multi-split Page-0 Seeded Split-KV unchanged when n_splits >= 2;
+    // reuse grouped single-split execution when n_splits == 1 (preferring >= 2 waves on multi-core).
+    const int blasst_splits = choose_decode_splits(n_full, /*use_blasst=*/true);
+    if (blasst_splits >= 2) {
+      return {1, blasst_splits};
+    }
+    if (base_groups >= min_mt_tasks && base_util >= 0.95) {
+      return {g_max, 1};
+    }
+    int best_g = g_max;
+    double best_score = (base_groups >= min_mt_tasks) ? base_util : (base_util - 0.25);
+    for (int g = g_max - 1; g >= 1; --g) {
+      if (gqa_ratio % g != 0) continue;
+      const int tasks = local_q_head_num / g;
+      const double u = calc_wave_util(tasks);
+      const double score = (tasks >= min_mt_tasks) ? u : (u - 0.25);
+      if (score > best_score + 0.02) {
+        best_score = score;
+        best_g = g;
+        if (tasks >= min_mt_tasks && u >= 0.98) break;
+      }
+    }
+    return {best_g, 1};
+  }
+
   void forward_decode(int layer_idx, const void* q_in, void* out, float* attn_lse, const int32_t* page_table,
                       int n_full, int tail_len, int active_sink_len, float scale, bool use_blasst, float tau_log2,
                       LUTKVDtype dtype) {
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
-    const int n_splits = choose_decode_splits(n_full, use_blasst);
+    const DecodePlan plan = choose_decode_plan(n_full, use_blasst);
+    const int q_group = plan.q_group;
+    const int n_splits = plan.n_splits;
 
     if (n_splits == 1) {
-      auto head_task = [this, layer_idx, q_in, out, attn_lse, page_table, n_full, tail_len, active_sink_len, scale,
-                        tau_log2, dtype](int lhq) {
-        const int global_hq = local_q_head_start + lhq;
-        const int lhk = lhq / gqa_ratio;
+      const int n_groups = local_q_head_num / q_group;
+      auto group_task = [this, layer_idx, q_in, out, attn_lse, page_table, n_full, tail_len, active_sink_len, scale,
+                         tau_log2, q_group, dtype](int gid) {
+        const int lhq0 = gid * q_group;
+        const int lhk = lhq0 / gqa_ratio;
         const size_t h_idx = head_index(layer_idx, lhk);
+        const lut_kv_calib_t* cp = calib_ptr(h_idx);
 
+        alignas(64) lut_kv_partial_t parts[kt_lut_kv::kMaxDecodeQGroup];
+        float lse_shifts[kt_lut_kv::kMaxDecodeQGroup];
         alignas(64) float q_f32[LUT_KV_D_HEAD];
-        const float* q_ptr;
-        if (dtype == LUTKVDtype::FP32) {
-          q_ptr = reinterpret_cast<const float*>(q_in) + (size_t)global_hq * LUT_KV_D_HEAD;
-        } else {
-          kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
-          q_ptr = q_f32;
+
+        lut_kv_prepared_q_t* pq_base = &pq_decode[lhq0];
+        for (int g = 0; g < q_group; ++g) {
+          const int global_hq = local_q_head_start + lhq0 + g;
+          const float* q_ptr;
+          if (dtype == LUTKVDtype::FP32) {
+            q_ptr = reinterpret_cast<const float*>(q_in) + (size_t)global_hq * LUT_KV_D_HEAD;
+          } else {
+            kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
+            q_ptr = q_f32;
+          }
+          lut_kv_prepare_q(cp, q_ptr, scale, &pq_base[g]);
+          lut_kv_partial_init(&parts[g]);
+          lse_shifts[g] = (attn_lse != nullptr) ? q_mu_lse_shift(cp, q_ptr, scale) : 0.0f;
         }
 
-        lut_kv_prepared_q_t* pq = &pq_decode[lhq];
-        lut_kv_prepare_q(calib_ptr(h_idx), q_ptr, scale, pq);
-
-        lut_kv_partial_t part;
-        lut_kv_partial_init(&part);
         if (n_full > 0) {
           lut_kv_attention_paged_full_pages(k_page_base(h_idx), v_page_base(h_idx), page_table,
-                                            active_sink_len > 0 ? sink_head(h_idx) : nullptr, active_sink_len, pq, 1, 0,
-                                            n_full, tau_log2, &part, nullptr);
+                                            active_sink_len > 0 ? sink_head(h_idx) : nullptr, active_sink_len, pq_base,
+                                            q_group, 0, n_full, tau_log2, parts, nullptr);
         }
         if (tail_len > 0) {
-          lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, pq, 1, &part);
+          lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, pq_base, q_group, parts);
         }
 
-        float* lse_ptr = attn_lse ? (attn_lse + global_hq) : nullptr;
-        if (dtype == LUTKVDtype::FP32) {
-          float* out_ptr = reinterpret_cast<float*>(out) + (size_t)global_hq * LUT_KV_D_HEAD;
-          lut_kv_partial_finalize(&part, 1, out_ptr, lse_ptr);
-        } else {
-          alignas(64) float out_f32[LUT_KV_D_HEAD];
-          lut_kv_partial_finalize(&part, 1, out_f32, lse_ptr);
-          kt_lut_kv::store_f32_to_row128(out_f32, out, (size_t)global_hq, dtype);
-        }
-        if (lse_ptr != nullptr) {
-          *lse_ptr += q_mu_lse_shift(calib_ptr(h_idx), q_ptr, scale);
+        for (int g = 0; g < q_group; ++g) {
+          const int global_hq = local_q_head_start + lhq0 + g;
+          float* lse_ptr = attn_lse ? (attn_lse + global_hq) : nullptr;
+          if (dtype == LUTKVDtype::FP32) {
+            float* out_ptr = reinterpret_cast<float*>(out) + (size_t)global_hq * LUT_KV_D_HEAD;
+            lut_kv_partial_finalize(&parts[g], 1, out_ptr, lse_ptr);
+          } else {
+            alignas(64) float out_f32[LUT_KV_D_HEAD];
+            lut_kv_partial_finalize(&parts[g], 1, out_f32, lse_ptr);
+            kt_lut_kv::store_f32_to_row128(out_f32, out, (size_t)global_hq, dtype);
+          }
+          if (lse_ptr != nullptr) {
+            *lse_ptr += lse_shifts[g];
+          }
         }
       };
 
-      if (local_q_head_num > 1 && local_threads > 1) {
-        subpool->do_work_stealing_job(local_q_head_num, head_task);
+      if (n_groups > 1 && local_threads > 1) {
+        subpool->do_work_stealing_job(n_groups, group_task);
       } else {
-        for (int lhq = 0; lhq < local_q_head_num; ++lhq) head_task(lhq);
+        for (int gid = 0; gid < n_groups; ++gid) group_task(gid);
       }
       return;
     }
 
     // Multi-split Decode (`n_splits >= 2`).
-    const int total_tasks = local_q_head_num * n_splits;
-
     if (!use_blasst) {
-      // Exact mode: single dispatch! Prepare all local Q LUTs inline (~1.5 us for 16 heads),
-      // fan out `local_q_head_num * n_splits` independent splits, then finalize inline.
+      // Exact mode: single dispatch over `n_groups * n_splits` GQA-grouped KV slices.
+      const int n_groups = local_q_head_num / q_group;
+      const int grouped_tasks = n_groups * n_splits;
+
       for (int lhq = 0; lhq < local_q_head_num; ++lhq) {
         const int global_hq = local_q_head_start + lhq;
         const int lhk = lhq / gqa_ratio;
@@ -767,28 +879,38 @@ class LUT_KV_TP {
         lut_kv_prepare_q(calib_ptr(h_idx), q_ptr, scale, &pq_decode[lhq]);
       }
 
-      subpool->do_work_stealing_job(total_tasks, [this, layer_idx, page_table, n_full, tail_len, active_sink_len,
-                                                  tau_log2, n_splits](int task_id) {
-        const int s = task_id / local_q_head_num;
-        const int lhq = task_id % local_q_head_num;
-        const int lhk = lhq / gqa_ratio;
-        const size_t h_idx = head_index(layer_idx, lhk);
+      subpool->do_work_stealing_job(
+          grouped_tasks, [this, layer_idx, page_table, n_full, tail_len, active_sink_len, tau_log2, q_group, n_groups,
+                          n_splits](int task_id) {
+            const int s = task_id / n_groups;
+            const int gid = task_id % n_groups;
+            const int lhq0 = gid * q_group;
+            const int lhk = lhq0 / gqa_ratio;
+            const size_t h_idx = head_index(layer_idx, lhk);
 
-        const int p_start = (n_full * s) / n_splits;
-        const int p_end = (n_full * (s + 1)) / n_splits;
+            const int p_start = (n_full * s) / n_splits;
+            const int p_end = (n_full * (s + 1)) / n_splits;
 
-        lut_kv_partial_t* part = &split_parts[(size_t)lhq * (size_t)n_splits + (size_t)s];
-        lut_kv_partial_init(part);
-        if (p_end > p_start) {
-          lut_kv_attention_paged_full_pages(k_page_base(h_idx), v_page_base(h_idx), page_table,
-                                            active_sink_len > 0 ? sink_head(h_idx) : nullptr, active_sink_len,
-                                            &pq_decode[lhq], 1, p_start, p_end, tau_log2, part, nullptr);
-        }
-        if (s == 0 && tail_len > 0) {
-          lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, &pq_decode[lhq], 1, part);
-        }
-      });
+            alignas(64) lut_kv_partial_t local_parts[kt_lut_kv::kMaxDecodeQGroup];
+            for (int g = 0; g < q_group; ++g) {
+              lut_kv_partial_init(&local_parts[g]);
+            }
+            if (p_end > p_start) {
+              lut_kv_attention_paged_full_pages(k_page_base(h_idx), v_page_base(h_idx), page_table,
+                                                active_sink_len > 0 ? sink_head(h_idx) : nullptr, active_sink_len,
+                                                &pq_decode[lhq0], q_group, p_start, p_end, tau_log2, local_parts,
+                                                nullptr);
+            }
+            if (s == 0 && tail_len > 0) {
+              lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, &pq_decode[lhq0], q_group,
+                                        local_parts);
+            }
+            for (int g = 0; g < q_group; ++g) {
+              split_parts[(size_t)(lhq0 + g) * (size_t)n_splits + (size_t)s] = local_parts[g];
+            }
+          });
     } else {
+      const int total_tasks = local_q_head_num * n_splits;
       // BLASST mode: Page-0 Seeded Split-KV!
       // Step 1: Prepare Q + evaluate logical Page 0 (BOS sink anchor) + raw tail to seed `seed_row_max[lhq]`.
       auto seed_task = [this, layer_idx, q_in, page_table, tail_len, active_sink_len, scale, tau_log2, n_splits,
@@ -884,72 +1006,103 @@ class LUT_KV_TP {
                        float tau_log2, LUTKVDtype dtype) {
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
 
-    int blk_sz = std::min(4, q_len);
-    while (blk_sz > 1) {
-      int n_qb = (q_len + blk_sz - 1) / blk_sz;
-      if (local_q_head_num * n_qb >= 3 * local_threads) break;
-      blk_sz = (blk_sz + 1) / 2;
+    // Bundle GQA sibling heads (up to 4) with query-token blocking (up to 4 -> max 16 queries per scan)
+    // so 2 KV pages (13.5 KiB) stay hot in L1d across both GQA heads and consecutive query tokens.
+    int q_group = 1;
+    for (int g = std::min(gqa_ratio, 4); g >= 1; --g) {
+      if (gqa_ratio % g == 0) {
+        q_group = g;
+        break;
+      }
     }
 
+    int blk_sz = std::min(4, q_len);
+    const int min_tasks = std::max(1, 2 * local_threads);
+    while (blk_sz > 1) {
+      int n_qb = (q_len + blk_sz - 1) / blk_sz;
+      if ((local_q_head_num / q_group) * n_qb >= min_tasks) break;
+      blk_sz = (blk_sz + 1) / 2;
+    }
+    if (local_threads > 1 && n_full < kt_lut_kv::kMultiCoreSplitMinPages) {
+      int n_qb = (q_len + blk_sz - 1) / blk_sz;
+      while (q_group > 1 && (local_q_head_num / q_group) * n_qb < min_tasks) {
+        int next_g = 1;
+        for (int g = q_group - 1; g >= 1; --g) {
+          if (gqa_ratio % g == 0) {
+            next_g = g;
+            break;
+          }
+        }
+        q_group = next_g;
+      }
+    }
+
+    const int n_groups = local_q_head_num / q_group;
     const int n_qb = (q_len + blk_sz - 1) / blk_sz;
-    const int total_tasks = local_q_head_num * n_qb;
+    const int total_tasks = n_groups * n_qb;
 
     auto qblock_task = [this, layer_idx, q_in, out, attn_lse, q_len, page_table, n_full, tail_len, active_sink_len,
-                        scale, tau_log2, blk_sz, dtype](int task_id) {
-      // Order tasks by (qb, lhq) so threads concurrently share GQA KV heads in L3 cache.
-      const int qb = task_id / local_q_head_num;
-      const int lhq = task_id % local_q_head_num;
-      const int global_hq = local_q_head_start + lhq;
-      const int lhk = lhq / gqa_ratio;
+                        scale, tau_log2, q_group, n_groups, blk_sz, dtype](int task_id) {
+      const int qb = task_id / n_groups;
+      const int gid = task_id % n_groups;
+      const int lhq0 = gid * q_group;
+      const int lhk = lhq0 / gqa_ratio;
       const size_t h_idx = head_index(layer_idx, lhk);
       const lut_kv_calib_t* cp = calib_ptr(h_idx);
 
       const int q0 = qb * blk_sz;
       const int blk = std::min(blk_sz, q_len - q0);
+      const int n_bundle = q_group * blk;
 
-      lut_kv_prepared_q_t pq_arr[4];
-      lut_kv_partial_t parts[4];
-      float lse_shifts[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      alignas(64) lut_kv_prepared_q_t pq_arr[16];
+      alignas(64) lut_kv_partial_t parts[16];
+      float lse_shifts[16];
       alignas(64) float q_f32[LUT_KV_D_HEAD];
 
-      for (int i = 0; i < blk; ++i) {
-        size_t row = (size_t)(q0 + i) * (size_t)config.q_head_num + (size_t)global_hq;
-        const float* q_ptr;
-        if (dtype == LUTKVDtype::FP32) {
-          q_ptr = reinterpret_cast<const float*>(q_in) + row * LUT_KV_D_HEAD;
-        } else {
-          kt_lut_kv::load_row128_to_f32(q_in, row, dtype, q_f32);
-          q_ptr = q_f32;
-        }
-        lut_kv_prepare_q(cp, q_ptr, scale, &pq_arr[i]);
-        lut_kv_partial_init(&parts[i]);
-        if (attn_lse != nullptr) {
-          lse_shifts[i] = q_mu_lse_shift(cp, q_ptr, scale);
+      for (int g = 0; g < q_group; ++g) {
+        const int global_hq = local_q_head_start + lhq0 + g;
+        for (int i = 0; i < blk; ++i) {
+          const int idx = g * blk + i;
+          size_t row = (size_t)(q0 + i) * (size_t)config.q_head_num + (size_t)global_hq;
+          const float* q_ptr;
+          if (dtype == LUTKVDtype::FP32) {
+            q_ptr = reinterpret_cast<const float*>(q_in) + row * LUT_KV_D_HEAD;
+          } else {
+            kt_lut_kv::load_row128_to_f32(q_in, row, dtype, q_f32);
+            q_ptr = q_f32;
+          }
+          lut_kv_prepare_q(cp, q_ptr, scale, &pq_arr[idx]);
+          lut_kv_partial_init(&parts[idx]);
+          lse_shifts[idx] = (attn_lse != nullptr) ? q_mu_lse_shift(cp, q_ptr, scale) : 0.0f;
         }
       }
 
       if (n_full > 0) {
         lut_kv_attention_paged_full_pages(k_page_base(h_idx), v_page_base(h_idx), page_table,
                                           active_sink_len > 0 ? sink_head(h_idx) : nullptr, active_sink_len, pq_arr,
-                                          blk, 0, n_full, tau_log2, parts, nullptr);
+                                          n_bundle, 0, n_full, tau_log2, parts, nullptr);
       }
       if (tail_len > 0) {
-        lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, pq_arr, blk, parts);
+        lut_kv_attention_raw_tail(raw_k_cp_head(h_idx), raw_v_head(h_idx), tail_len, pq_arr, n_bundle, parts);
       }
 
-      for (int i = 0; i < blk; ++i) {
-        size_t row = (size_t)(q0 + i) * (size_t)config.q_head_num + (size_t)global_hq;
-        float* lse_ptr = attn_lse ? (attn_lse + row) : nullptr;
-        if (dtype == LUTKVDtype::FP32) {
-          float* out_ptr = reinterpret_cast<float*>(out) + row * LUT_KV_D_HEAD;
-          lut_kv_partial_finalize(&parts[i], 1, out_ptr, lse_ptr);
-        } else {
-          alignas(64) float out_f32[LUT_KV_D_HEAD];
-          lut_kv_partial_finalize(&parts[i], 1, out_f32, lse_ptr);
-          kt_lut_kv::store_f32_to_row128(out_f32, out, row, dtype);
-        }
-        if (lse_ptr != nullptr) {
-          *lse_ptr += lse_shifts[i];
+      for (int g = 0; g < q_group; ++g) {
+        const int global_hq = local_q_head_start + lhq0 + g;
+        for (int i = 0; i < blk; ++i) {
+          const int idx = g * blk + i;
+          size_t row = (size_t)(q0 + i) * (size_t)config.q_head_num + (size_t)global_hq;
+          float* lse_ptr = attn_lse ? (attn_lse + row) : nullptr;
+          if (dtype == LUTKVDtype::FP32) {
+            float* out_ptr = reinterpret_cast<float*>(out) + row * LUT_KV_D_HEAD;
+            lut_kv_partial_finalize(&parts[idx], 1, out_ptr, lse_ptr);
+          } else {
+            alignas(64) float out_f32[LUT_KV_D_HEAD];
+            lut_kv_partial_finalize(&parts[idx], 1, out_f32, lse_ptr);
+            kt_lut_kv::store_f32_to_row128(out_f32, out, row, dtype);
+          }
+          if (lse_ptr != nullptr) {
+            *lse_ptr += lse_shifts[idx];
+          }
         }
       }
     };
