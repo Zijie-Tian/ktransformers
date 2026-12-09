@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-High-level Python wrapper for KTransformers' multi-core SIMD hybrid quantized
+High-level Python wrapper for KTransformers' multi-core SIMD quantized
 KV-Cache Attention operator (`kt_kernel_ext.lut_kv`):
-  - Canonical `LUTAttn` (`had_score`) Post-RoPE Sym-INT2 Keys (2.50 bpw, signed FWHT + 4x4 Query-cov refit)
+  - Analytical NF2-RMS Post-RoPE 2-bit Keys (2.50 bpw, `mu_k` centering + signed FWHT-128 + FP16 RMS, zero search & zero refit)
+  - 1024B `INT8` Double-LUT + 8-bit Adder -> `INT16` `idx28` -> Integer V `UE8M0` Fusion -> 128B LUT -> `MXFP4` direct pipeline
   - Unrotated zero-search OCP MXFP4 Values (4.25 bpw) -> 3.375 bpw total KV
   - Standard BLASST dynamic block sparsity + NUMA-local 128-token Paged KV Pool (aligned with KT Q4_0)
 
@@ -21,10 +22,13 @@ Provides:
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass
+import inspect
 import math
 import os
 from pathlib import Path
+import platform
 import sys
 import threading
 import time
@@ -32,6 +36,54 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
+
+try:
+    from torch.nn.attention import SDPBackend as _SDPBackend, sdpa_kernel as _sdpa_kernel
+except ImportError:
+    _SDPBackend = None  # type: ignore[assignment]
+    _sdpa_kernel = None  # type: ignore[assignment]
+
+
+def _detect_sdpa_supports_gqa() -> bool:
+    if F is None or not hasattr(F, "scaled_dot_product_attention"):
+        return False
+    try:
+        return "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
+    except (TypeError, ValueError):
+        try:
+            _q = torch.zeros((1, 2, 1, 1), dtype=torch.float32)
+            _kv = torch.zeros((1, 1, 1, 1), dtype=torch.float32)
+            F.scaled_dot_product_attention(_q, _kv, _kv, enable_gqa=True)
+            return True
+        except Exception:
+            return False
+
+
+_SDPA_SUPPORTS_GQA: bool = _detect_sdpa_supports_gqa()
+_IS_X86_CPU: bool = platform.machine().lower() in ("x86_64", "amd64")
+_CUDA_FUSED_SDPA_CACHE: Dict[Tuple[str, torch.dtype], bool] = {}
+
+
+def _cuda_has_fused_sdpa(device: torch.device, dtype: torch.dtype) -> bool:
+    if device.type != "cuda" or _sdpa_kernel is None or _SDPBackend is None:
+        return False
+    key = (str(device), dtype)
+    cached = _CUDA_FUSED_SDPA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        backends = [_SDPBackend.FLASH_ATTENTION, _SDPBackend.EFFICIENT_ATTENTION]
+        if hasattr(_SDPBackend, "CUDNN_ATTENTION"):
+            backends.append(_SDPBackend.CUDNN_ATTENTION)
+        q_probe = torch.zeros((1, 2, 16, 128), device=device, dtype=dtype)
+        with _sdpa_kernel(backends):
+            _ = F.scaled_dot_product_attention(q_probe, q_probe, q_probe, is_causal=True)
+        ok = True
+    except Exception:
+        ok = False
+    _CUDA_FUSED_SDPA_CACHE[key] = ok
+    return ok
 
 try:
     from transformers.cache_utils import Cache
@@ -300,7 +352,6 @@ class KTLutKVCache(Cache):
         q_head_num: int,
         kv_head_num: int,
         max_seq_len: int = 16384,
-        sink_tokens: int = 0,
         blasst_a: float = 0.0,
         enable_split_kv: int = 1,
         cpuinfer: Any = None,
@@ -326,9 +377,6 @@ class KTLutKVCache(Cache):
             raise ValueError(f"page_size must be a positive multiple of 64, got {self.page_size}")
         self.max_seq_len = int(max_seq_len)
         self.max_pages = max(1, (self.max_seq_len + self.page_size - 1) // self.page_size + 1)
-        self.sink_tokens = int(sink_tokens)
-        if self.sink_tokens != 0:
-            raise ValueError(f"KTLutKVCache uses all-quantized LUTAttn (sink_tokens must be 0, got {self.sink_tokens})")
         self.blasst_a = float(blasst_a)
         self.enable_split_kv = int(enable_split_kv)
         self.auto_calibrate_on_prefill = bool(auto_calibrate_on_prefill)
@@ -357,7 +405,6 @@ class KTLutKVCache(Cache):
             self.q_head_num,
             self.kv_head_num,
             self.max_pages,
-            self.sink_tokens,
             self.blasst_a,
             self.enable_split_kv,
             self.cpuinfer.backend_,
@@ -368,6 +415,7 @@ class KTLutKVCache(Cache):
         self._layer_kv_lens: List[int] = [0] * self.layer_num
         self._layer_calibrated: List[bool] = [False] * self.layer_num
         self._pending_step: Dict[int, Tuple[int, int]] = {}
+        self.max_tokens_seen: int = 0
 
         # Lazily allocated reusable pinned CPU & GPU staging buffers (keyed by dtype / device)
         self._pin_available: bool = torch.cuda.is_available()
@@ -399,25 +447,21 @@ class KTLutKVCache(Cache):
     # Calibration management
     # ------------------------------------------------------------------
     def load_calibration(self, calib_source: Any) -> None:
-        """Load offline `lutattn_v1` calibration (`mu_k`, optional `q_cov`) into all layers/heads."""
+        """Load offline `lutattn_nf2_v1` (`mu_k`-only) calibration into all layers/heads."""
         if isinstance(calib_source, (str, os.PathLike)):
             payload = torch.load(os.fspath(calib_source), map_location="cpu", weights_only=False)
         elif hasattr(calib_source, "mu_k"):
             payload = {
-                "format": "lutattn_v1",
+                "format": "lutattn_nf2_v1",
                 "mu_k": calib_source.mu_k,
-                "q_cov": getattr(calib_source, "q_cov", None),
-                "ridge": getattr(calib_source, "ridge", 0.08),
+                "had_sign_seed_base": getattr(calib_source, "had_sign_seed_base", 314159),
             }
         else:
             payload = calib_source
 
-        fmt = payload.get("format", "lutattn_v1")
-        if fmt != "lutattn_v1":
-            raise ValueError(f"Expected lutattn_v1 calibration payload, got format={fmt!r}")
-        ridge = float(payload.get("ridge", 0.08))
-        if not math.isfinite(ridge) or abs(ridge - 0.08) > 1e-6:
-            raise ValueError(f"KTLutKVCache requires ridge == 0.08, got {ridge!r}")
+        fmt = payload.get("format", "lutattn_nf2_v1")
+        if fmt != "lutattn_nf2_v1":
+            raise ValueError(f"Expected lutattn_nf2_v1 calibration payload, got format={fmt!r}")
         seed_base = int(payload.get("had_sign_seed_base", 314159))
         if seed_base != 314159:
             raise ValueError(f"KTLutKVCache requires had_sign_seed_base == 314159, got {seed_base}")
@@ -429,27 +473,12 @@ class KTLutKVCache(Cache):
                 f"got {tuple(mu_k.shape)}"
             )
 
-        q_cov_raw = payload.get("q_cov")
-        q_cov: Optional[torch.Tensor] = None
-        if q_cov_raw is not None:
-            q_cov = q_cov_raw.detach().to(device="cpu", dtype=torch.float32).contiguous()
-            if (
-                tuple(q_cov.shape) != (self.layer_num, self.kv_head_num, 128, 128)
-                or not torch.isfinite(q_cov).all()
-            ):
-                raise ValueError(
-                    f"Calibration q_cov must be finite ({self.layer_num}, {self.kv_head_num}, 128, 128), "
-                    f"got {tuple(q_cov.shape)}"
-                )
-
         for layer_idx in range(self.layer_num):
             for hk in range(self.kv_head_num):
-                q_cov_ptr = int(q_cov[layer_idx, hk].data_ptr()) if q_cov is not None else 0
                 self.op.set_calib(
                     layer_idx,
                     hk,
                     int(mu_k[layer_idx, hk].data_ptr()),
-                    q_cov_ptr,
                 )
             self._layer_calibrated[layer_idx] = True
 
@@ -457,25 +486,16 @@ class KTLutKVCache(Cache):
         self,
         layer_idx: int,
         k_tokens: torch.Tensor,
-        q_tokens: Optional[torch.Tensor] = None,
         calib_skip_tokens: int = 4,
     ) -> None:
-        """Calibrate a single layer online from `[n_k, kv_head_num, 128]` post-RoPE K and optional `[n_q, q_head_num, 128]` Q."""
+        """Calibrate a single layer online (`mu_k`-only) from `[n_k, kv_head_num, 128]` post-RoPE K."""
         k_cpu = k_tokens.detach().to(device="cpu").contiguous()
         kt_dt = _torch_dtype_to_lut_kv(k_cpu.dtype)
-        q_ptr = 0
-        n_q = 0
-        if q_tokens is not None and q_tokens.numel() > 0:
-            q_cpu = q_tokens.detach().to(device="cpu", dtype=k_cpu.dtype).contiguous()
-            q_ptr = int(q_cpu.data_ptr())
-            n_q = int(q_cpu.shape[0])
         self.op.calibrate_layer(
             layer_idx,
             int(k_cpu.data_ptr()),
             int(k_cpu.shape[0]),
             kt_dt,
-            q_ptr,
-            n_q,
             int(calib_skip_tokens),
         )
         self._layer_calibrated[layer_idx] = True
@@ -524,6 +544,7 @@ class KTLutKVCache(Cache):
         self.op.reset_all()
         self._layer_kv_lens = [0] * self.layer_num
         self._pending_step.clear()
+        self.max_tokens_seen = 0
         self.timing.reset()
 
     def crop(self, max_length: int) -> None:
@@ -539,12 +560,21 @@ class KTLutKVCache(Cache):
     def active_kv_bytes(self) -> int:
         return sum(int(self.op.active_kv_bytes(l)) for l in self._layer_kv_lens)
 
+    def total_kv_bytes(self) -> int:
+        return self.active_kv_bytes()
+
     def allocated_kv_bytes(self) -> int:
         return int(self.op.allocated_bytes())
 
     def effective_bpw(self) -> float:
         kv_len = self.get_seq_length(0)
         return float(self.op.kv_bpw(kv_len)) if kv_len > 0 else 0.0
+
+    def effective_bits_per_elem(self) -> float:
+        return self.effective_bpw()
+
+    def active_backend_name(self) -> str:
+        return f"kt_lut_kv_{self.ext.lut_kv.active_backend_name()}"
 
     def update(
         self,
@@ -571,6 +601,8 @@ class KTLutKVCache(Cache):
         self.page_manager.ensure_pages_for(kv_len_after)
         self._pending_step[layer_idx] = (kv_len_before, q_len)
         self._layer_kv_lens[layer_idx] = kv_len_after
+        if kv_len_after > self.max_tokens_seen:
+            self.max_tokens_seen = kv_len_after
         _ACTIVE_CACHE.cache = self
         return key_states, value_states
 
@@ -824,38 +856,131 @@ class KTLutKVCache(Cache):
 
         # --------------------------------------------------------------
         # Path 2: Cold Prefill (`kv_len_before == 0`, `q_len > 1`)
-        # Exact causal SDPA on compute device + multi-core AVX-512 KV pack
+        # Exact causal SDPA on compute device + multi-core SIMD KV pack
         # --------------------------------------------------------------
         if kv_len_before == 0:
             t0 = time.perf_counter() if self.record_timing else 0.0
             n_rep = self.q_head_num // self.kv_head_num
-            k_rep = _repeat_kv(key, n_rep)
-            v_rep = _repeat_kv(value, n_rep)
             local_mask = None
             if attention_mask is not None and attention_mask.ndim == 4:
                 local_mask = attention_mask[:, :, -q_len:, :q_len]
-            if not is_cuda and dtype in (torch.float16, torch.bfloat16) and local_mask is None:
-                # Avoid emulated half-precision CPU SDPA fallback (~15-20x slower on ARM64/non-AMX CPUs).
-                attn_out = F.scaled_dot_product_attention(
-                    query.float(),
-                    k_rep.float(),
-                    v_rep.float(),
-                    dropout_p=0.0,
-                    scale=scale,
-                    is_causal=True,
-                ).to(dtype=dtype)
-            else:
-                attn_out = F.scaled_dot_product_attention(
-                    query,
-                    k_rep,
-                    v_rep,
-                    attn_mask=local_mask,
-                    dropout_p=0.0,
-                    scale=scale,
-                    is_causal=(local_mask is None),
+            cpu_sdpa_ctx = (
+                _sdpa_kernel(_SDPBackend.MATH)
+                if (
+                    not is_cuda
+                    and not _IS_X86_CPU
+                    and q_len > 128
+                    and _sdpa_kernel is not None
+                    and _SDPBackend is not None
                 )
+                else nullcontext()
+            )
+            if not is_cuda and dtype in (torch.float16, torch.bfloat16) and local_mask is None:
+                # Avoid emulated half-precision CPU SDPA fallback (~15-20x slower on ARM64/non-AMX CPUs)
+                # and avoid n_rep x FP32 KV replication when SDPA supports native GQA.
+                q_f32 = query.float()
+                with cpu_sdpa_ctx:
+                    if _SDPA_SUPPORTS_GQA and n_rep > 1:
+                        attn_out = F.scaled_dot_product_attention(
+                            q_f32,
+                            key.float(),
+                            value.float(),
+                            dropout_p=0.0,
+                            scale=scale,
+                            is_causal=True,
+                            enable_gqa=True,
+                        ).to(dtype=dtype)
+                    else:
+                        k_rep = _repeat_kv(key, n_rep)
+                        v_rep = _repeat_kv(value, n_rep)
+                        attn_out = F.scaled_dot_product_attention(
+                            q_f32,
+                            k_rep.float(),
+                            v_rep.float(),
+                            dropout_p=0.0,
+                            scale=scale,
+                            is_causal=True,
+                        ).to(dtype=dtype)
+            elif is_cuda and local_mask is None and q_len > 2048 and not _cuda_has_fused_sdpa(device, dtype):
+                # Memory-bounded causal query tiling (q_tile=1024) on CUDA builds without Flash/MemEff SDPA:
+                # keeps peak attention workspace < 256 MiB even at 8K-16K while skipping upper-triangle blocks.
+                attn_out = torch.empty_like(query)
+                k_rep_full = None if (_SDPA_SUPPORTS_GQA and n_rep > 1) else _repeat_kv(key, n_rep)
+                v_rep_full = None if (_SDPA_SUPPORTS_GQA and n_rep > 1) else _repeat_kv(value, n_rep)
+                q_tile = 1024
+                for q0 in range(0, q_len, q_tile):
+                    q1 = min(q_len, q0 + q_tile)
+                    q_sl = query[:, :, q0:q1, :]
+                    tile_mask = (
+                        None
+                        if q0 == 0
+                        else torch.ones((q1 - q0, q1), device=device, dtype=torch.bool).tril(diagonal=q0)
+                    )
+                    done_tile = False
+                    if _SDPA_SUPPORTS_GQA and n_rep > 1:
+                        try:
+                            attn_out[:, :, q0:q1, :] = F.scaled_dot_product_attention(
+                                q_sl,
+                                key[:, :, :q1, :],
+                                value[:, :, :q1, :],
+                                attn_mask=tile_mask,
+                                dropout_p=0.0,
+                                scale=scale,
+                                is_causal=(q0 == 0),
+                                enable_gqa=True,
+                            )
+                            done_tile = True
+                        except (RuntimeError, TypeError, ValueError):
+                            if k_rep_full is None:
+                                k_rep_full = _repeat_kv(key, n_rep)
+                                v_rep_full = _repeat_kv(value, n_rep)
+                    if not done_tile:
+                        assert k_rep_full is not None and v_rep_full is not None
+                        attn_out[:, :, q0:q1, :] = F.scaled_dot_product_attention(
+                            q_sl,
+                            k_rep_full[:, :, :q1, :],
+                            v_rep_full[:, :, :q1, :],
+                            attn_mask=tile_mask,
+                            dropout_p=0.0,
+                            scale=scale,
+                            is_causal=(q0 == 0),
+                        )
+            else:
+                attn_out = None
+                with cpu_sdpa_ctx:
+                    if _SDPA_SUPPORTS_GQA and n_rep > 1:
+                        try:
+                            attn_out = F.scaled_dot_product_attention(
+                                query,
+                                key,
+                                value,
+                                attn_mask=local_mask,
+                                dropout_p=0.0,
+                                scale=scale,
+                                is_causal=(local_mask is None),
+                                enable_gqa=True,
+                            )
+                        except (RuntimeError, TypeError, ValueError):
+                            attn_out = None
+                    if attn_out is None:
+                        k_rep = _repeat_kv(key, n_rep)
+                        v_rep = _repeat_kv(value, n_rep)
+                        attn_out = F.scaled_dot_product_attention(
+                            query,
+                            k_rep,
+                            v_rep,
+                            attn_mask=local_mask,
+                            dropout_p=0.0,
+                            scale=scale,
+                            is_causal=(local_mask is None),
+                        )
             attn_out = attn_out.transpose(1, 2).contiguous()  # [1, q_len, H_q, 128]
-            t1 = time.perf_counter() if self.record_timing else 0.0
+            if self.record_timing:
+                if is_cuda:
+                    torch.cuda.synchronize(device)
+                t1 = time.perf_counter()
+            else:
+                t1 = 0.0
 
             k_t = key[0].transpose(0, 1).contiguous()    # [q_len, H_kv, 128]
             v_t = value[0].transpose(0, 1).contiguous()  # [q_len, H_kv, 128]
@@ -867,8 +992,7 @@ class KTLutKVCache(Cache):
                 k_cpu, v_cpu = k_t, v_t
 
             if self.auto_calibrate_on_prefill and not self._layer_calibrated[layer_idx] and q_len >= 16:
-                q_cal_cpu = query[0].transpose(0, 1).detach().to(device="cpu", dtype=k_cpu.dtype).contiguous()
-                self.calibrate_layer(layer_idx, k_cpu, q_cal_cpu)
+                self.calibrate_layer(layer_idx, k_cpu)
 
             self._run_append_kv(layer_idx, k_cpu, v_cpu, kv_len_before=0)
             if self.record_timing:
@@ -899,11 +1023,11 @@ class KTLutKVCache(Cache):
 
         # Exact causal local chunk attention (FP32 logits + LSE for exact FlashDecoding merge)
         n_rep = self.q_head_num // self.kv_head_num
-        k_rep = _repeat_kv(key, n_rep)    # [1, H_q, q_len, 128]
-        v_rep = _repeat_kv(value, n_rep)  # [1, H_q, q_len, 128]
         used_cpu_flash = False
-        if not is_cuda and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention_for_cpu"):
+        if not is_cuda and _IS_X86_CPU and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention_for_cpu"):
             try:
+                k_rep = _repeat_kv(key, n_rep)
+                v_rep = _repeat_kv(value, n_rep)
                 out_f32, lse_f32 = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(
                     query.float(),
                     k_rep.float(),
@@ -920,15 +1044,33 @@ class KTLutKVCache(Cache):
                 used_cpu_flash = False
 
         if not used_cpu_flash:
-            scores_local = torch.matmul(query.float(), k_rep.float().transpose(-1, -2)) * scale  # [1, H_q, q_len, q_len]
             causal_tri = torch.triu(
                 torch.ones((q_len, q_len), device=device, dtype=torch.bool),
                 diagonal=1,
             )
-            scores_local = scores_local.masked_fill(causal_tri, float("-inf"))
-            lse_local = torch.logsumexp(scores_local, dim=-1)[0].transpose(0, 1)  # [q_len, H_q] float32
-            probs_local = torch.softmax(scores_local, dim=-1)
-            out_local = torch.matmul(probs_local, v_rep.float())[0].transpose(0, 1)  # [q_len, H_q, 128] float32
+            if n_rep > 1:
+                q_f = query.float().reshape(1, self.kv_head_num, n_rep, q_len, self.head_dim)
+                k_f = key.float().unsqueeze(2)
+                v_f = value.float().unsqueeze(2)
+                scores_local = torch.matmul(q_f, k_f.transpose(-1, -2)) * scale  # [1, H_kv, n_rep, q_len, q_len]
+                scores_local = scores_local.masked_fill(causal_tri, float("-inf"))
+                lse_local = (
+                    torch.logsumexp(scores_local, dim=-1)
+                    .reshape(self.q_head_num, q_len)
+                    .transpose(0, 1)
+                )  # [q_len, H_q] float32
+                probs_local = torch.softmax(scores_local, dim=-1)
+                out_local = (
+                    torch.matmul(probs_local, v_f)
+                    .reshape(self.q_head_num, q_len, self.head_dim)
+                    .transpose(0, 1)
+                )  # [q_len, H_q, 128] float32
+            else:
+                scores_local = torch.matmul(query.float(), key.float().transpose(-1, -2)) * scale
+                scores_local = scores_local.masked_fill(causal_tri, float("-inf"))
+                lse_local = torch.logsumexp(scores_local, dim=-1)[0].transpose(0, 1)  # [q_len, H_q] float32
+                probs_local = torch.softmax(scores_local, dim=-1)
+                out_local = torch.matmul(probs_local, value.float())[0].transpose(0, 1)  # [q_len, H_q, 128] float32
 
         # Online-Softmax LSE merge on compute device
         out_hist_dev = out_hist_cpu.to(device=device, non_blocking=False) if is_cuda else out_hist_cpu
@@ -937,7 +1079,12 @@ class KTLutKVCache(Cache):
         w_hist = torch.exp(lse_hist_dev - m).unsqueeze(-1)
         w_local = torch.exp(lse_local - m).unsqueeze(-1)
         out_merged = ((w_hist * out_hist_dev.float() + w_local * out_local) / (w_hist + w_local)).to(dtype=dtype)
-        t2 = time.perf_counter() if self.record_timing else 0.0
+        if self.record_timing:
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            t2 = time.perf_counter()
+        else:
+            t2 = 0.0
 
         # Pack the new chunk into the compressed KV cache
         k_t = key[0].transpose(0, 1).contiguous()

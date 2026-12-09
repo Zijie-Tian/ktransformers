@@ -20,29 +20,28 @@ extern "C" {
 /* ========================================================================== *
  * Single-Core SIMD Hybrid KV-Cache Attention (`LUTAttn`, `D_HEAD = 128`)     *
  *                                                                            *
- * Implements the canonical `lutattn` (`had_score` K + unrotated MXFP4 V)     *
+ * Implements the canonical `lutattn` (`NF2-RMS` K + unrotated MXFP4 V)       *
  * KV-cache quantization and fused SIMD decode pipeline:                      *
- *   1. Cache Cadence      : `sink_tokens = 0`, `residual_k = 128`, `G = 32`. *
- *                           Cold K flushes in complete 128-token blocks      *
- *                           (2 x 64-token pages); trailing `< 128` tokens    *
- *                           stay raw unrotated FP16.                         *
- *   2. Offline Centering  : Subtract static per-head post-RoPE channel mean  *
- *                           `mu_k[128]` (compensated in raw tail via single  *
- *                           scalar `q_mu_log2 = (q . mu_k) * scale * log2e`, *
- *                           exact under Softmax shift invariance).           *
- *   3. Signed FWHT (`had`): Model-agnostic orthogonal transform              *
- *                           `y = ((k - mu_k) * s) @ H` via O(D log D) FWHT   *
- *                           with fixed seed `314159 + D` sign vector `s`.    *
- *   4. Score-Fit INT2 K   : 4 x 32-dim groups; 3-seed (1.0/0.74/0.5) x 2-iter*
- *                           odd-grid `{-3, -1, +1, +3}` MSE code selection   *
- *                           followed by joint 4x4 Query-weighted half-scale  *
- *                           refit `(Z^T W Z) h = Z^T W y` with FP16 monotone *
- *                           guard (2.50 bpw, zero zero-point), scored via    *
- *                           64-token AVX-512 / NEON T-MAC LUT microkernel.   *
- *   5. MXFP4 V + BLASST   : 100% unrotated zero-search OCP MXFP4 V           *
- *                           (`4.25 bpw`, `R_v = 0`) + `expf`-free 128-entry  *
- *                           LUT Softmax + optional BLASST (arXiv:2512.12087) *
- *                           block pruning (disabled / Exact by default).     *
+ *   1. Steady-State Format : `G = 32` (`K = 2.50 bpw`, `V = 4.25 bpw`,       *
+ *                            `KV = 3.375 bpw`).                              *
+ *   2. Offline Centering   : Subtract static per-head post-RoPE channel mean *
+ *                            `mu_k[128]` (compensated in raw tail via single *
+ *                            scalar `q_mu_log2 = (q . mu_k) * scale * log2e`,*
+ *                            exact under Softmax shift invariance).          *
+ *   3. Signed FWHT (`had`) : Model-agnostic orthogonal transform             *
+ *                            `y = ((k - mu_k) * s) @ H` via O(D log D) FWHT  *
+ *                            with fixed seed `314159 + D` sign vector `s`.   *
+ *   4. Analytical NF2-RMS K: 4 x 32-dim groups; zero-search, zero-refit      *
+ *                            FP16 group RMS `sigma_b = sqrt(mean(y^2)+1e-12)`*
+ *                            with N(0,1) 4-level Lloyd-Max codebook          *
+ *                            `[-1.51041761, -0.45278003, +0.45278003,        *
+ *                              +1.51041761]` and threshold `tau_+ = 0.981599`*
+ *                            paired into adjacent 2-channel 4-bit nibbles,   *
+ *                            scored via 1024B INT8 double-LUT + 8-bit adder. *
+ *   5. MXFP4 V + BLASST    : 100% unrotated zero-search OCP MXFP4 V          *
+ *                            (`4.25 bpw`) + `expf`-free 128-entry LUT        *
+ *                            Softmax + optional BLASST (arXiv:2512.12087)    *
+ *                            block pruning (disabled / Exact by default).    *
  * ========================================================================== */
 
 enum {
@@ -55,53 +54,56 @@ enum {
     LUT_KV_MAX_SINK           = 16
 };
 
-#define LUT_KV_SCOREFIT_RIDGE       0.08f
+#define LUT_KV_NF2_C1               0.45278003f
+#define LUT_KV_NF2_C2               1.51041761f
+#define LUT_KV_NF2_TAU_POS          0.98159882f  /* 0.5f * (C1 + C2) */
+#define LUT_KV_NF2_RMS_EPS          1.0e-12f
+
 #define LUT_KV_BLASST_DISABLED      0.0f  /* Exact mode (lambda = 0, tau = -inf) */
 #define LUT_KV_BLASST_DEFAULT_SCALE 1.0f  /* lambda = 1.0 / L_kv (e.g. log2 = -12 @ 4K) */
 
-/* Offline per-KV-head calibration state for `lutattn` (`had_score`) Post-RoPE K. */
+/* Offline per-KV-head calibration state for `lutattn` (`NF2-RMS`) Post-RoPE K. */
 typedef struct {
-    float mu_k[LUT_KV_D_HEAD];                           /* Per-channel post-RoPE K mean            */
-    float score_metric[LUT_KV_D_HEAD][LUT_KV_D_HEAD];    /* Rotated-space W = C'/mean(diag)+0.08 I  */
-    int   has_score_metric;                              /* 1 = use 4x4 scorefit; 0 = MSE fallback  */
+    float mu_k[LUT_KV_D_HEAD]; /* Per-channel post-RoPE K mean */
 } lut_kv_calib_t;
 
-/* 64-token quantized Key page: 2048B codes + 512B FP16 half-scales = 2560B (2.50 bpw).
+/* 64-token quantized Key page: 2048B codes + 512B FP16 RMS scales = 2560B (2.50 bpw).
  * `codes[b][sg]` uses an even/odd byte interleave (`2*k` = tok `k`, `2*k+1` = tok `k+32`)
- * so AVX-512 unpacks 64 tokens into `uint16` via Port-0 shifts/masks with zero lane extracts.
+ * and pairs adjacent 2-bit NF2 indices into 4-bit nibbles:
+ *   `lo = idx[4*sg + 0] | (idx[4*sg + 1] << 2)`
+ *   `hi = idx[4*sg + 2] | (idx[4*sg + 3] << 2)`
+ *   `codes[b][sg][slot] = lo | (hi << 4)`.
  */
 typedef struct {
-    uint8_t  codes[4][8][64];       /* [b=0..3 (G=32)][sg=0..7 (g=4)][even/odd interleaved 64B]  */
-    uint16_t half_scales[4][64];    /* IEEE FP16 score-fitted half-scale h per [b=0..3][t=0..63] */
+    uint8_t  codes[4][8][64];       /* [b=0..3 (G=32)][sg=0..7 (g=4)][even/odd interleaved 64B] */
+    uint16_t half_scales[4][64];    /* IEEE FP16 group RMS sigma_b per [b=0..3][t=0..63]        */
 } lut_k_page64_t;
 
 /* 64-token quantized Value page: 4096B VNNI nibbles + 256B UE8M0 = 4352B (4.25 bpw). */
 typedef struct {
-    uint8_t qs[2][8][4][64];        /* [sub=0..1 (32 tok)][dp=0..7 (16 ch)][g4=0..3][64B VNNI]   */
-    uint8_t exp[2][4][32];          /* [sub=0..1 (32 tok)][b=0..3 (32 ch)][t=0..31] UE8M0        */
+    uint8_t qs[2][8][4][64];        /* [sub=0..1 (32 tok)][dp=0..7 (16 ch)][g4=0..3][64B VNNI]  */
+    uint8_t exp[2][4][32];          /* [sub=0..1 (32 tok)][b=0..3 (32 ch)][t=0..31] UE8M0       */
 } lut_v_page64_t;
 
-/* Multi-page single-KV-head cache container for `lutattn` INT2-K + Unrotated MXFP4-V. */
+/* Multi-page single-KV-head cache container for `lutattn` NF2-RMS K + Unrotated MXFP4 V. */
 typedef struct {
-    lut_k_page64_t *k_pages;        /* 64B-aligned array of quantized 64-token K pages           */
-    lut_v_page64_t *v_pages;        /* 64B-aligned array of quantized 64-token V pages           */
-    float          *k_sink;         /* 64B-aligned raw FP16-rounded sink K [sink_tokens*128]     */
-    float          *k_tail;         /* 64B-aligned raw FP16-rounded tail K [max_tail*128]        */
-    float          *k_pending_raw;  /* Reserved staging pointer for incremental page sealing     */
-    float          *v_pending_raw;  /* Reserved staging pointer for incremental page sealing     */
-    float           mu_k[LUT_KV_D_HEAD]; /* Offline channel mean (original channel order)        */
-    float          *score_metric;   /* 64B-aligned [128*128] rotated score metric W (or NULL)    */
-    int             has_calib;      /* 0 = zero mean, 1 = calibrated                             */
-    int             has_score_metric; /* 0 = identity metric (had_mse), 1 = Q-weighted scorefit  */
-    int             sink_tokens;    /* Configured sink token count (`0..LUT_KV_MAX_SINK`, def 0) */
+    lut_k_page64_t *k_pages;        /* 64B-aligned array of quantized 64-token K pages          */
+    lut_v_page64_t *v_pages;        /* 64B-aligned array of quantized 64-token V pages          */
+    float          *k_sink;         /* 64B-aligned raw FP16-rounded sink K [sink_tokens*128]    */
+    float          *k_tail;         /* 64B-aligned raw FP16-rounded tail K [max_tail*128]       */
+    float          *k_pending_raw;  /* Reserved staging pointer for incremental page sealing    */
+    float          *v_pending_raw;  /* Reserved staging pointer for incremental page sealing    */
+    float           mu_k[LUT_KV_D_HEAD]; /* Offline channel mean (original channel order)       */
+    int             has_calib;      /* 0 = zero mean, 1 = calibrated                            */
+    int             sink_tokens;    /* Configured sink token count (`0..LUT_KV_MAX_SINK`, def 0)*/
     int             k_sink_len;     /* Active FP16 sink tokens overriding page 0 `[0..k_sink_len)`*/
     int             num_full_k_pages;
     int             num_full_v_pages;
-    int             k_tail_len;     /* Active raw unrotated FP16 tail K tokens                   */
-    int             v_tail_len;     /* Partial V tokens (<64) packed into trailing v_pages slot  */
-    int             l_kv;           /* Total cached tokens                                       */
+    int             k_tail_len;     /* Active raw unrotated FP16 tail K tokens                  */
+    int             v_tail_len;     /* Partial V tokens (<64) packed into trailing v_pages slot */
+    int             l_kv;           /* Total cached tokens                                      */
     int             max_tokens;
-    int             residual_k;     /* K flush unit / FP16 residual window (default 128; 0=none) */
+    int             residual_k;     /* K flush unit / FP16 residual window (default 128; 0=none)*/
 } lut_kv_cache_t;
 
 /* Optional runtime telemetry for BLASST pruning & timing breakdown. */
@@ -123,6 +125,10 @@ int lut_kv_has_neon_dotprod(void);
 int lut_kv_has_i8mm(void);
 int lut_kv_has_sme2(void);
 
+/* Optional runtime backend selector for A/B benchmarking and cross-backend verification.
+ * Default `LUT_KV_BACKEND_AUTO` selects the highest supported backend at runtime
+ * (`SME2 -> ARMV86_I8MM -> ARMV8_NEON -> AVX-512 -> SCALAR`) without altering lower paths.
+ */
 enum {
     LUT_KV_BACKEND_AUTO        = 0,
     LUT_KV_BACKEND_SCALAR      = 1,
@@ -148,29 +154,22 @@ void lut_kv_transform_k_rows(const float * LUT_KV_RESTRICT k_src,
                              const lut_kv_calib_t * LUT_KV_RESTRICT calib,
                              float * LUT_KV_RESTRICT dst);
 
-/* Initialize `calib_out` to zero mean and identity score metric (`has_score_metric = 0`). */
+/* Initialize `calib_out` to zero mean. */
 void lut_kv_calib_init_identity(lut_kv_calib_t * LUT_KV_RESTRICT calib_out);
 
-/* Build `lut_kv_calib_t` directly from offline `mu_k[128]` and `q_cov[128*128] = E[Q^T Q]`.
- * Either `mu_k` or `q_cov_128x128` may be NULL (zero mean / identity metric fallback).
- * Returns 0 on success, -1 on invalid or non-finite arguments.
+/* Build `lut_kv_calib_t` from offline `mu_k[128]` (`mu_k == NULL` initializes zero mean).
+ * Returns 0 on success, -1 on invalid or non-finite `mu_k`.
  */
-int lut_kv_calib_from_q_cov(const float * LUT_KV_RESTRICT mu_k,
-                            const float * LUT_KV_RESTRICT q_cov_128x128,
-                            lut_kv_calib_t * LUT_KV_RESTRICT calib_out);
+int lut_kv_calib_from_mu(const float * LUT_KV_RESTRICT mu_k,
+                         lut_kv_calib_t * LUT_KV_RESTRICT calib_out);
 
-/* Calibrate offline per-head LUTAttn statistics from post-RoPE K `[n_k_tokens, 128]` and
- * optional post-RoPE Q `[n_q_tokens, 128]`:
+/* Calibrate offline per-head LUTAttn `mu_k` from post-RoPE K `[n_k_tokens, 128]`:
  *   - Computes `mu_k` over `k_calib[start_t .. n_k_tokens)` where
  *     `start_t = (n_k_tokens > calib_skip_tokens) ? calib_skip_tokens : 0`.
- *   - When `q_calib != NULL && n_q_tokens > 0`, computes `C = (1/n_q) Q^T Q` and derives
- *     the rotated-space metric `W = C' / mean(diag(C')) + 0.08 I`.
  * Returns 0 on success, -1 on invalid arguments.
  */
 int lut_kv_calibrate_lutattn(const float * LUT_KV_RESTRICT k_calib,
                              int n_k_tokens,
-                             const float * LUT_KV_RESTRICT q_calib,
-                             int n_q_tokens,
                              int calib_skip_tokens,
                              lut_kv_calib_t * LUT_KV_RESTRICT calib_out);
 
@@ -184,8 +183,8 @@ int  lut_kv_cache_init(lut_kv_cache_t * LUT_KV_RESTRICT cache,
                        int residual_k);
 void lut_kv_cache_free(lut_kv_cache_t * LUT_KV_RESTRICT cache);
 
-/* Install offline LUTAttn calibration (`mu_k` + optional rotated `score_metric`) on `cache`.
- * Pass `NULL` to reset to zero mean and identity score metric.
+/* Install offline LUTAttn calibration (`mu_k`) on `cache`.
+ * Pass `NULL` to reset to zero mean.
  */
 int lut_kv_cache_set_calib(lut_kv_cache_t * LUT_KV_RESTRICT cache,
                            const lut_kv_calib_t * LUT_KV_RESTRICT calib);
@@ -193,7 +192,7 @@ int lut_kv_cache_set_calib(lut_kv_cache_t * LUT_KV_RESTRICT cache,
 /* Quantize and pack `n_tokens` contiguous `[n_tokens, 128]` K and V rows into `cache`:
  *   - Cold K flushes complete `residual_k`-token blocks (`floor(n_tokens / residual_k) * residual_k`
  *     when `residual_k > 0` and divisible by 64, or all tokens when `residual_k == 0`) using
- *     the canonical LUTAttn (`had_score`) 3-seed + 4x4 scorefit encoder (`2.50 bpw`).
+ *     the single-pass analytical `NF2-RMS` encoder (`2.50 bpw`).
  *   - Trailing `< residual_k` K tokens stay raw unrotated FP16 in `cache->k_tail`.
  *   - All Value tokens are packed directly into unrotated OCP MXFP4 (`4.25 bpw`;
  *     `v_mse_scale_search == 0` is the canonical zero-search mode).
@@ -204,7 +203,9 @@ int lut_kv_cache_build(lut_kv_cache_t * LUT_KV_RESTRICT cache,
                        int n_tokens,
                        int v_mse_scale_search);
 
-/* Physical compressed footprint in bytes and effective bits per KV element. */
+/* Physical compressed footprint in bytes, and pure steady-state quantized format bitwidth
+ * (`bpw`, strictly excluding head FP16 sink `S` and tail FP16 residual `R`: `3.375 bpw`).
+ */
 size_t lut_kv_cache_bytes(const lut_kv_cache_t * LUT_KV_RESTRICT cache);
 double lut_kv_cache_bpw(const lut_kv_cache_t * LUT_KV_RESTRICT cache);
 
@@ -217,12 +218,7 @@ double lut_kv_cache_bpw(const lut_kv_cache_t * LUT_KV_RESTRICT cache);
  */
 float lut_kv_blasst_log2_thresh(float threshold_scale_factor, int l_kv);
 
-/* Portable C11 scalar reference decode for `n_q` queries (`[n_q, 128]`) sharing `cache`.
- * `blasst_threshold_scale_factor`: standard BLASST parameter `a >= 0`:
- *   - `0.0f` (`LUT_KV_BLASST_DISABLED`, recommended default): exact MXFP4 Softmax (0% skip).
- *   - `> 0.0f` (e.g., `1.0f`): dynamic block pruning with `lambda = min(a / l_kv, 1)`.
- * Returns 0 on success, -1 on invalid arguments.
- */
+/* Portable C11 scalar reference decode for `n_q` queries (`[n_q, 128]`) sharing `cache`. */
 int lut_kv_attention_decode_scalar(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
                                    const float * LUT_KV_RESTRICT q_in,
                                    int n_q,
@@ -231,9 +227,7 @@ int lut_kv_attention_decode_scalar(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
                                    float * LUT_KV_RESTRICT out,
                                    lut_kv_profile_t * LUT_KV_RESTRICT prof);
 
-/* Single-core SIMD decode with runtime dispatch to AVX-512, NEON + DotProd, or scalar.
- * Supports MHA and GQA with queries sharing the same KV head.
- */
+/* Single-core SIMD decode with runtime dispatch to AVX-512, NEON + DotProd, I8MM, SME2, or scalar. */
 int lut_kv_attention_decode(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
                             const float * LUT_KV_RESTRICT q_in,
                             int n_q,
@@ -246,12 +240,18 @@ int lut_kv_attention_decode(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
  * Page-Level Pack & Paged / Split-KV Attention Primitives                    *
  * ========================================================================== */
 
-/* Precomputed T-MAC LUT (from rotated q' = (q * s) H) + raw base-2-scaled Q & shift scalar. */
+/* Precomputed 1024B INT8 double-LUT (`Q x NF2 Codebook` for 4 x 16 channel pairs)
+ * + direct `idx28` (`1` unit = `(1/28) * log2`) scales & raw base-2-scaled Q / shift scalar.
+ * Exact 64B-aligned size (`2112 B = 33 * 64 B`).
+ */
 typedef struct {
-    uint8_t lut_u8[4][8][16] __attribute__((aligned(64)));
-    float   lut_scale_log2[4];
+    uint8_t lut_u8[4][16][16] __attribute__((aligned(64)));
     float   q_raw_scaled[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+    float   q_raw_scaled_idx28[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+    float   lut_scale_idx28[4];
+    float   q_mu_idx28;
     float   q_mu_log2;
+    uint8_t _pad[40];
 } lut_kv_prepared_q_t;
 
 /* Unnormalized Online-Softmax partial state (base-2 log space) for Split-KV / Chunk merge. */
@@ -300,7 +300,7 @@ int lut_kv_pack_sink_k(const float * LUT_KV_RESTRICT k_rows,
                        int n_sink,
                        float * LUT_KV_RESTRICT k_sink_dst);
 
-/* Prepare a query row (`[128]`) into a reusable rotated T-MAC LUT + raw scaled Q + `q_mu_log2`. */
+/* Prepare a query row (`[128]`) into a reusable rotated 1024B INT8 double-LUT + raw scaled Q + `q_mu_log2`. */
 void lut_kv_prepare_q(const lut_kv_calib_t * LUT_KV_RESTRICT calib,
                       const float * LUT_KV_RESTRICT q_row,
                       float scale,

@@ -22,6 +22,9 @@
 
 namespace kt_lut_kv {
 
+static_assert(sizeof(lut_kv_prepared_q_t) % 64 == 0, "lut_kv_prepared_q_t must be 64-byte aligned");
+static_assert(sizeof(lut_kv_partial_t) % 64 == 0, "lut_kv_partial_t must be 64-byte aligned");
+
 constexpr int kMaxDecodeSplits = 64;
 constexpr int kMaxDecodeQGroup = 8;
 // Multi-core aggregate L2/L3 cache holds <=4K contexts (~3.4 MiB across 8 KV heads);
@@ -306,49 +309,33 @@ class LUT_KV_TP {
     return global_hk >= local_kv_head_start && global_hk < local_kv_head_start + local_kv_head_num;
   }
 
-  void set_calib(int layer_idx, int global_hk, const float* mu_k, const float* q_cov) {
+  void set_calib(int layer_idx, int global_hk, const float* mu_k) {
     if (!owns_kv_head(global_hk)) return;
     int lhk = global_hk - local_kv_head_start;
     size_t h_idx = head_index(layer_idx, lhk);
-    if (mu_k == nullptr && q_cov == nullptr) {
+    if (mu_k == nullptr) {
       lut_kv_calib_init_identity(&calibs[h_idx]);
       has_calib[h_idx] = 0;
       return;
     }
-    if (lut_kv_calib_from_q_cov(mu_k, q_cov, &calibs[h_idx]) != 0) {
-      throw std::invalid_argument("LUT_KV_TP::set_calib: invalid or non-finite mu_k / q_cov");
+    if (lut_kv_calib_from_mu(mu_k, &calibs[h_idx]) != 0) {
+      throw std::invalid_argument("LUT_KV_TP::set_calib: invalid or non-finite mu_k");
     }
     has_calib[h_idx] = 1;
   }
 
   void calibrate_layer(int layer_idx, const void* k_calib, int n_tokens, LUTKVDtype dtype,
-                       const void* q_calib = nullptr, int n_q_tokens = 0,
                        int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP) {
     if (local_kv_head_num <= 0) return;
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
     int calib_failed = 0;
-    auto calib_fn = [this, layer_idx, k_calib, n_tokens, dtype, q_calib, n_q_tokens, calib_skip_tokens,
-                     &calib_failed](int lhk) {
+    auto calib_fn = [this, layer_idx, k_calib, n_tokens, dtype, calib_skip_tokens, &calib_failed](int lhk) {
       int global_hk = local_kv_head_start + lhk;
       std::vector<float> k_tmp((size_t)n_tokens * LUT_KV_D_HEAD);
       kt_lut_kv::gather_head_rows_to_f32(k_calib, config.kv_head_num, global_hk, 0, n_tokens, dtype, k_tmp.data());
 
-      std::vector<float> q_tmp;
-      const float* q_ptr = nullptr;
-      int total_q_rows = 0;
-      if (q_calib != nullptr && n_q_tokens > 0) {
-        total_q_rows = n_q_tokens * gqa_ratio;
-        q_tmp.resize((size_t)total_q_rows * LUT_KV_D_HEAD);
-        for (int g = 0; g < gqa_ratio; ++g) {
-          kt_lut_kv::gather_head_rows_to_f32(
-              q_calib, config.q_head_num, global_hk * gqa_ratio + g, 0, n_q_tokens, dtype,
-              q_tmp.data() + (size_t)g * (size_t)n_q_tokens * LUT_KV_D_HEAD);
-        }
-        q_ptr = q_tmp.data();
-      }
-
       size_t h_idx = head_index(layer_idx, lhk);
-      int rc = lut_kv_calibrate_lutattn(k_tmp.data(), n_tokens, q_ptr, total_q_rows, calib_skip_tokens, &calibs[h_idx]);
+      int rc = lut_kv_calibrate_lutattn(k_tmp.data(), n_tokens, calib_skip_tokens, &calibs[h_idx]);
       if (rc == 0) {
         has_calib[h_idx] = 1;
       } else {
@@ -836,7 +823,7 @@ class LUT_KV_TP {
                        int n_subpages, int kv_len, float scale, float tau_log2, LUTKVDtype dtype) {
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
 
-    // Bundle GQA sibling heads (up to 4) with query-token blocking (up to 4 -> max 16 queries per scan)
+    // Bundle GQA sibling heads (up to 4) with query-token blocking (up to 16 -> max 64 queries per scan)
     // so 2 KV subpages (13.5 KiB) stay hot in L1d across both GQA heads and consecutive query tokens.
     int q_group = 1;
     for (int g = std::min(gqa_ratio, 4); g >= 1; --g) {
@@ -846,11 +833,12 @@ class LUT_KV_TP {
       }
     }
 
-    int blk_sz = std::min(4, q_len);
+    int blk_sz = std::min(16, q_len);
     const int min_tasks = std::max(1, 2 * local_threads);
     while (blk_sz > 1) {
       int n_qb = (q_len + blk_sz - 1) / blk_sz;
-      if ((local_q_head_num / q_group) * n_qb >= min_tasks) break;
+      int tasks = (local_q_head_num / q_group) * n_qb;
+      if (tasks >= min_tasks && (calc_wave_util(tasks) >= 0.94 || tasks >= 8 * local_threads)) break;
       blk_sz = (blk_sz + 1) / 2;
     }
     if (local_threads > 1 && n_subpages < kt_lut_kv::kMultiCoreSplitMinPages) {
@@ -884,9 +872,9 @@ class LUT_KV_TP {
       const int blk = std::min(blk_sz, q_len - q0);
       const int n_bundle = q_group * blk;
 
-      alignas(64) lut_kv_prepared_q_t pq_arr[16];
-      alignas(64) lut_kv_partial_t parts[16];
-      float lse_shifts[16];
+      alignas(64) lut_kv_prepared_q_t pq_arr[64];
+      alignas(64) lut_kv_partial_t parts[64];
+      float lse_shifts[64];
       alignas(64) float q_f32[LUT_KV_D_HEAD];
 
       for (int g = 0; g < q_group; ++g) {

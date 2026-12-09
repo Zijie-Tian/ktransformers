@@ -65,88 +65,6 @@ SME2_NEON_INLINE float sme2_fast_ldexp_sum(int sum, int exp) {
     return ((float)sum * sme2_fast_pow2i(exp + 24)) * 5.9604644775390625e-8f;
 }
 
-SME2_NEON_INLINE void sme2_neon_accum_scaled(float32x4_t dst[2],
-                                             uint16x8_t sum,
-                                             float32x4_t hs_lo,
-                                             float32x4_t hs_hi,
-                                             float qscale) {
-    int16x8_t z = vreinterpretq_s16_u16(vsubq_u16(sum, vdupq_n_u16(1008)));
-    float32x4_t z0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(z)));
-    float32x4_t z1 = vcvtq_f32_s32(vmovl_high_s16(z));
-    float32x4_t p0 = vmulq_f32(z0, vmulq_n_f32(hs_lo, qscale));
-    __asm__("" : "+w"(p0));
-    dst[0] = vaddq_f32(dst[0], p0);
-    float32x4_t p1 = vmulq_f32(z1, vmulq_n_f32(hs_hi, qscale));
-    __asm__("" : "+w"(p1));
-    dst[1] = vaddq_f32(dst[1], p1);
-}
-
-/* Score 2 queries simultaneously on one K-page (fits 100% in 28 NEON registers, zero stack spills!). */
-LUT_KV_TARGET_NEON
-static void sme2_neon_score_page_2q(const prepared_q_t *pq2,
-                                    const lut_k_page64_t *kp,
-                                    float scores2[2][64]) {
-    const uint8x16_t mask15 = vdupq_n_u8(15);
-    for (int t = 0; t < 32; t += 16) {
-        float32x4_t ev0[4] = {0}, od0[4] = {0};
-        float32x4_t ev1[4] = {0}, od1[4] = {0};
-
-        for (int b = 0; b < 4; ++b) {
-            uint16x8_t e0_0 = vdupq_n_u16(0), e1_0 = e0_0, o0_0 = e0_0, o1_0 = e0_0;
-            uint16x8_t e0_1 = e0_0,           e1_1 = e0_0, o0_1 = e0_0, o1_1 = e0_0;
-
-            #pragma clang loop unroll(full)
-            for (int sg = 0; sg < 8; ++sg) {
-                uint8x16x2_t codes = vld2q_u8(&kp->codes[b][sg][2 * t]);
-                uint8x16_t ce_lo = vandq_u8(codes.val[0], mask15);
-                uint8x16_t ce_hi = vshrq_n_u8(codes.val[0], 4);
-                uint8x16_t co_lo = vandq_u8(codes.val[1], mask15);
-                uint8x16_t co_hi = vshrq_n_u8(codes.val[1], 4);
-
-                uint8x16_t l0 = vld1q_u8(pq2[0].lut_u8[b][sg]);
-                uint8x16_t l1 = vld1q_u8(pq2[1].lut_u8[b][sg]);
-
-                uint8x16_t u0 = vaddq_u8(vqtbl1q_u8(l0, ce_lo), vshlq_n_u8(vqtbl1q_u8(l0, ce_hi), 1));
-                uint8x16_t v0 = vaddq_u8(vqtbl1q_u8(l0, co_lo), vshlq_n_u8(vqtbl1q_u8(l0, co_hi), 1));
-                e0_0 = vaddw_u8(e0_0, vget_low_u8(u0)); e1_0 = vaddw_high_u8(e1_0, u0);
-                o0_0 = vaddw_u8(o0_0, vget_low_u8(v0)); o1_0 = vaddw_high_u8(o1_0, v0);
-
-                uint8x16_t u1 = vaddq_u8(vqtbl1q_u8(l1, ce_lo), vshlq_n_u8(vqtbl1q_u8(l1, ce_hi), 1));
-                uint8x16_t v1 = vaddq_u8(vqtbl1q_u8(l1, co_lo), vshlq_n_u8(vqtbl1q_u8(l1, co_hi), 1));
-                e0_1 = vaddw_u8(e0_1, vget_low_u8(u1)); e1_1 = vaddw_high_u8(e1_1, u1);
-                o0_1 = vaddw_u8(o0_1, vget_low_u8(v1)); o1_1 = vaddw_high_u8(o1_1, v1);
-            }
-
-            const uint16_t *hs = &kp->half_scales[b][t];
-            float16x8_t h_e0 = vreinterpretq_f16_u16(vld1q_u16(hs +  0));
-            float16x8_t h_e1 = vreinterpretq_f16_u16(vld1q_u16(hs +  8));
-            float16x8_t h_o0 = vreinterpretq_f16_u16(vld1q_u16(hs + 32));
-            float16x8_t h_o1 = vreinterpretq_f16_u16(vld1q_u16(hs + 40));
-
-            float32x4_t f_e00 = vcvt_f32_f16(vget_low_f16(h_e0)),  f_e01 = vcvt_f32_f16(vget_high_f16(h_e0));
-            float32x4_t f_e10 = vcvt_f32_f16(vget_low_f16(h_e1)),  f_e11 = vcvt_f32_f16(vget_high_f16(h_e1));
-            float32x4_t f_o00 = vcvt_f32_f16(vget_low_f16(h_o0)),  f_o01 = vcvt_f32_f16(vget_high_f16(h_o0));
-            float32x4_t f_o10 = vcvt_f32_f16(vget_low_f16(h_o1)),  f_o11 = vcvt_f32_f16(vget_high_f16(h_o1));
-
-            float ls0 = pq2[0].lut_scale_log2[b];
-            sme2_neon_accum_scaled(ev0 + 0, e0_0, f_e00, f_e01, ls0);
-            sme2_neon_accum_scaled(ev0 + 2, e1_0, f_e10, f_e11, ls0);
-            sme2_neon_accum_scaled(od0 + 0, o0_0, f_o00, f_o01, ls0);
-            sme2_neon_accum_scaled(od0 + 2, o1_0, f_o10, f_o11, ls0);
-
-            float ls1 = pq2[1].lut_scale_log2[b];
-            sme2_neon_accum_scaled(ev1 + 0, e0_1, f_e00, f_e01, ls1);
-            sme2_neon_accum_scaled(ev1 + 2, e1_1, f_e10, f_e11, ls1);
-            sme2_neon_accum_scaled(od1 + 0, o0_1, f_o00, f_o01, ls1);
-            sme2_neon_accum_scaled(od1 + 2, o1_1, f_o10, f_o11, ls1);
-        }
-
-        for (int i = 0; i < 4; ++i) {
-            vst1q_f32(scores2[0] + t + 4 * i, ev0[i]); vst1q_f32(scores2[0] + t + 32 + 4 * i, od0[i]);
-            vst1q_f32(scores2[1] + t + 4 * i, ev1[i]); vst1q_f32(scores2[1] + t + 32 + 4 * i, od1[i]);
-        }
-    }
-}
 
 SME2_NEON_INLINE void sme2_neon_pack_4q_stride16(uint8x16_t wl0, uint8x16_t wl1, uint8x16_t wl2, uint8x16_t wl3,
                                                  uint8x16_t wh0, uint8x16_t wh1, uint8x16_t wh2, uint8x16_t wh3,
@@ -429,93 +347,107 @@ static inline void sme2_flush_supertile_dispatch(const sme2_supertile_queue_t *q
  * Super-Tile Orchestrator (`Phase 1 NEON` -> `Phase 2 SME2`)
  * ============================================================================ */
 
+
 LUT_KV_TARGET_NEON __attribute__((noinline))
-static int sme2_prepare_supertile_neon(const neon_page_source_t *src,
-                                       const prepared_q_t *pq,
-                                       int nq,
-                                       int p0,
-                                       int p1,
-                                       const neon_exp_table_t *lut,
-                                       float tau,
-                                       lut_kv_partial_t *parts,
-                                       lut_kv_profile_t *prof,
-                                       float scores_st[][LUT_KV_SME2_Q_TILE + 1][64],
-                                       sme2_supertile_queue_t *q_st) {
-    /* 1. Tight cache-streaming QK pass across all packed K-pages in `[p0, p1)` */
+static int sme2_prepare_supertile_neon_idx28(const neon_page_source_t *src,
+                                             const prepared_q_t *pq,
+                                             int nq,
+                                             int p0,
+                                             int p1,
+                                             const neon_exp_table_t *lut,
+                                             int32_t tau_idx28,
+                                             lut_kv_partial_t *parts,
+                                             lut_kv_profile_t *prof,
+                                             int16_t scores_st[][LUT_KV_SME2_Q_TILE + 1][64],
+                                             sme2_supertile_queue_t *q_st) {
+    /* 1. Tight cache-streaming QK pass outputting compact INT16 idx28 coordinates */
     for (int p = p0; p < p1; ++p) {
         if (p < src->packed_pages) {
             int s = p - p0;
             int phys = src->table ? src->table[p] : p;
             int q = 0;
             for (; q + 2 <= nq; q += 2) {
-                sme2_neon_score_page_2q(pq + q, src->k + phys, scores_st[s] + q);
+                neon_score_page_2q_idx28(pq + q, src->k + phys,
+                                         scores_st[s][q], scores_st[s][q + 1]);
             }
             for (; q < nq; ++q) {
-                neon_score_page(pq + q, src->k + phys, scores_st[s][q]);
+                neon_score_page_idx28(pq + q, src->k + phys, scores_st[s][q]);
             }
         }
     }
 
-    float init_rmax[LUT_KV_SME2_Q_TILE];
-    float cur_rmax[LUT_KV_SME2_Q_TILE];
-    float cur_denom[LUT_KV_SME2_Q_TILE];
+    int     init_has[LUT_KV_SME2_Q_TILE];
+    int16_t init_rmax[LUT_KV_SME2_Q_TILE];
+    int     cur_has[LUT_KV_SME2_Q_TILE];
+    int16_t cur_rmax[LUT_KV_SME2_Q_TILE];
+    float   cur_denom[LUT_KV_SME2_Q_TILE];
     for (int q = 0; q < nq; ++q) {
-        init_rmax[q] = parts[q].row_max;
-        cur_rmax[q]  = parts[q].row_max;
+        partial_init_idx28_state(parts + q, &init_has[q], &init_rmax[q]);
+        cur_has[q]   = init_has[q];
+        cur_rmax[q]  = init_rmax[q];
         cur_denom[q] = parts[q].denominator;
     }
     q_st->njobs[0] = q_st->njobs[1] = q_st->njobs[2] = q_st->njobs[3] = 0;
     q_st->wg_used = 0;
 
-    int q_quads  = (nq + 3) >> 2;
-    int w_stride = (nq <= 4) ? 16 : ((nq <= 8) ? 32 : 64);
+    int q_quads   = (nq + 3) >> 2;
+    int w_stride  = (nq <= 4) ? 16 : ((nq <= 8) ? 32 : 64);
     int max_jumps = 0;
 
-    /* 2. Zero-spill Online-Softmax + shared-`UE8M0` Softmax-bypass packing */
+    const uint8x16_t vz8      = vdupq_n_u8(0);
+    const uint16x8_t vz16     = vdupq_n_u16(0);
+    const int16x8_t  v127     = vdupq_n_s16(127);
+    const int16x8_t  vmin_act = vdupq_n_s16(-32767);
+    const int16x8_t  vninf16  = vdupq_n_s16(INT16_MIN);
+
+    /* 2. Pure-integer Online-Softmax + shared-`UE8M0` V-exp fusion + MXFP4 packing */
     for (int p = p0; p < p1; ++p) {
         int s = p - p0;
         int phys = src->table ? src->table[p] : p;
         int count = 64;
         if (src->tokens && src->tokens - 64 * p < count) count = src->tokens - 64 * p;
         int groups = count > 32 ? 2 : 1;
+        int cnt_arr[2] = { count < 32 ? count : 32, count > 32 ? (count - 32) : 0 };
 
         const float *raw = (p < src->packed_pages)
                                ? src->k_sink
                                : (src->k_tail + (size_t)(p - src->packed_pages) * 64 * LUT_KV_D_HEAD);
         int raw_count = (p < src->packed_pages)
-                            ? ((p == 0 && raw) ? src->sink_len : 0)
+                            ? ((p == 0 && raw) ? (src->sink_len < count ? src->sink_len : count) : 0)
                             : count;
 
-        float peaks[LUT_KV_SME2_Q_TILE][2];
-        int any_page_active = 0;
+        int16_t peaks[LUT_KV_SME2_Q_TILE][2];
+        int     page_active[LUT_KV_SME2_Q_TILE];
+        int     any_page_active = 0;
 
         for (int q = 0; q < nq; ++q) {
             if (__builtin_expect(raw_count > 0, 0)) {
                 for (int t = 0; t < raw_count; ++t) {
                     const float *kr = raw + (size_t)t * LUT_KV_D_HEAD;
                     float dot = 0.0f;
-                    for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq[q].q_raw_scaled[j] * kr[j];
-                    scores_st[s][q][t] = dot - pq[q].q_mu_log2;
+                    for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq[q].q_raw_scaled_idx28[j] * kr[j];
+                    scores_st[s][q][t] = float_idx28_to_i16_sat(dot - pq[q].q_mu_idx28);
                 }
             }
             if (__builtin_expect(count < 64, 0)) {
-                for (int t = count; t < 64; ++t) scores_st[s][q][t] = -INFINITY;
+                for (int t = count; t < 64; ++t) scores_st[s][q][t] = INT16_MIN;
             }
-            peaks[q][0] = neon_max32(scores_st[s][q]);
-            peaks[q][1] = neon_max32(scores_st[s][q] + 32);
+            peaks[q][0] = neon_max32_i16(scores_st[s][q]);
+            peaks[q][1] = cnt_arr[1] > 0 ? neon_max32_i16(scores_st[s][q] + 32) : (int16_t)INT16_MIN;
+            int16_t page_max = (cnt_arr[1] > 0 && peaks[q][1] > peaks[q][0]) ? peaks[q][1] : peaks[q][0];
 
             if (__builtin_expect(prof != NULL, 0)) {
                 ++prof->pages_total;
                 prof->groups_total += (uint64_t)groups;
             }
-            if (cur_rmax[q] > -INFINITY && fmaxf(peaks[q][0], peaks[q][1]) - cur_rmax[q] < tau) {
+            if (cur_has[q] && ((int32_t)page_max - (int32_t)cur_rmax[q]) < tau_idx28) {
                 if (__builtin_expect(prof != NULL, 0)) {
                     ++prof->pages_skipped;
                     prof->groups_skipped += (uint64_t)groups;
                 }
-                peaks[q][0] = -INFINITY;
-                peaks[q][1] = -INFINITY;
+                page_active[q] = 0;
             } else {
+                page_active[q] = 1;
                 any_page_active = 1;
             }
         }
@@ -524,65 +456,68 @@ static int sme2_prepare_supertile_neon(const neon_page_source_t *src,
 
         const lut_v_page64_t *vp = src->v + phys;
         for (int sub = 0; sub < groups; ++sub) {
-            float   u_scores[LUT_KV_SME2_Q_TILE][32] __attribute__((aligned(64)));
+            uint8x16_t valid_lo, valid_hi;
+            neon_valid_mask32(cnt_arr[sub], &valid_lo, &valid_hi);
+
+            int16_t u_scores[LUT_KV_SME2_Q_TILE][32] __attribute__((aligned(64)));
             uint8_t active_qs[LUT_KV_SME2_Q_TILE];
             int     na = 0;
 
             for (int q = 0; q < nq; ++q) {
-                float peak = peaks[q][sub];
-                if (!(peak > -INFINITY)) continue;
+                if (!page_active[q]) continue;
+                int16_t peak = peaks[q][sub];
 
-                if (peak > cur_rmax[q]) {
-                    if (cur_rmax[q] > -INFINITY) {
-                        cur_denom[q] *= exp2f(cur_rmax[q] - peak);
-                        ++max_jumps;
-                    }
+                if (!cur_has[q]) {
+                    cur_has[q]  = 1;
                     cur_rmax[q] = peak;
-                } else if (peak - cur_rmax[q] < tau) {
+                } else if (peak > cur_rmax[q]) {
+                    cur_denom[q] *= exp2f((float)((int32_t)cur_rmax[q] - (int32_t)peak) * (1.0f / 28.0f));
+                    cur_rmax[q] = peak;
+                    ++max_jumps;
+                } else if (((int32_t)peak - (int32_t)cur_rmax[q]) < tau_idx28) {
                     if (__builtin_expect(prof != NULL, 0)) ++prof->groups_skipped;
                     continue;
                 }
 
-                const float *sc_ptr = scores_st[s][q] + sub * 32;
-                float32x4_t sv[8];
-                for (int i = 0; i < 8; ++i) sv[i] = vld1q_f32(sc_ptr + 4 * i);
+                const int16_t *sc_ptr = scores_st[s][q] + sub * 32;
+                int16x8_t vrm = vdupq_n_s16(cur_rmax[q]);
+                int16x8_t u0 = vqsubq_s16(vld1q_s16(sc_ptr +  0), vrm);
+                int16x8_t u1 = vqsubq_s16(vld1q_s16(sc_ptr +  8), vrm);
+                int16x8_t u2 = vqsubq_s16(vld1q_s16(sc_ptr + 16), vrm);
+                int16x8_t u3 = vqsubq_s16(vld1q_s16(sc_ptr + 24), vrm);
 
-                int e_p = floor_exp_mxfp4(peak - cur_rmax[q]);
-                float bias = cur_rmax[q] + (float)e_p;
-                uint8x16_t w0 = neon_weights16(lut, sv, bias);
-                uint8x16_t w1 = neon_weights16(lut, sv + 4, bias);
-                int sum = vaddlvq_u8(vaddq_u8(w0, w1));
+                int e_p = floor_exp_idx28((int32_t)peak - (int32_t)cur_rmax[q]);
+                int16_t bias_p = (int16_t)(28 * e_p - 58);
+                uint8x16_t w0 = neon_weights16_idx28(lut, u0, u1, bias_p, valid_lo);
+                uint8x16_t w1 = neon_weights16_idx28(lut, u2, u3, bias_p, valid_hi);
+                int sum = (int)vaddlvq_u8(vaddq_u8(w0, w1));
                 if (!sum) continue;
                 cur_denom[q] += sme2_fast_ldexp_sum(sum, e_p - 1);
 
-                float32x4_t vrm = vdupq_n_f32(cur_rmax[q]);
-                for (int i = 0; i < 8; ++i) {
-                    vst1q_f32(u_scores[q] + 4 * i, vsubq_f32(sv[i], vrm));
-                }
+                vst1q_s16(u_scores[q] +  0, u0);
+                vst1q_s16(u_scores[q] +  8, u1);
+                vst1q_s16(u_scores[q] + 16, u2);
+                vst1q_s16(u_scores[q] + 24, u3);
                 active_qs[na++] = (uint8_t)q;
             }
 
             if (na == 0) continue;
 
             for (int b = 0; b < 4; ++b) {
-                float32x4_t ev[8];
-                const int32x4_t   v127   = vdupq_n_s32(127);
-                const uint32x4_t  vz0    = vdupq_n_u32(0);
-                const float32x4_t vneg30 = vdupq_n_f32(-1e30f);
-                for (int half = 0; half < 2; ++half) {
-                    uint8x16_t exps = vld1q_u8(vp->exp[sub][b] + half * 16);
-                    uint16x8_t low  = vmovl_u8(vget_low_u8(exps));
-                    uint16x8_t high = vmovl_high_u8(exps);
-                    uint32x4_t e0 = vmovl_u16(vget_low_u16(low));
-                    uint32x4_t e1 = vmovl_high_u16(low);
-                    uint32x4_t e2 = vmovl_u16(vget_low_u16(high));
-                    uint32x4_t e3 = vmovl_high_u16(high);
-                    int i = half * 4;
-                    ev[i + 0] = vbslq_f32(vceqq_u32(e0, vz0), vneg30, vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(e0), v127)));
-                    ev[i + 1] = vbslq_f32(vceqq_u32(e1, vz0), vneg30, vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(e1), v127)));
-                    ev[i + 2] = vbslq_f32(vceqq_u32(e2, vz0), vneg30, vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(e2), v127)));
-                    ev[i + 3] = vbslq_f32(vceqq_u32(e3, vz0), vneg30, vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(e3), v127)));
-                }
+                uint8x16_t ex0 = vld1q_u8(vp->exp[sub][b] +  0);
+                uint8x16_t ex1 = vld1q_u8(vp->exp[sub][b] + 16);
+                uint8x16_t m0  = vandq_u8(vcgtq_u8(ex0, vz8), valid_lo);
+                uint8x16_t m1  = vandq_u8(vcgtq_u8(ex1, vz8), valid_hi);
+
+                int16x8_t ev0 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ex0))), v127), 28);
+                int16x8_t ev1 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(ex0)),         v127), 28);
+                int16x8_t ev2 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ex1))), v127), 28);
+                int16x8_t ev3 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(ex1)),         v127), 28);
+
+                uint16x8_t zm0 = vceqq_u16(vmovl_u8(vget_low_u8(m0)), vz16);
+                uint16x8_t zm1 = vceqq_u16(vmovl_high_u8(m0),         vz16);
+                uint16x8_t zm2 = vceqq_u16(vmovl_u8(vget_low_u8(m1)), vz16);
+                uint16x8_t zm3 = vceqq_u16(vmovl_high_u8(m1),         vz16);
 
                 int jidx = q_st->njobs[b];
                 sme2_pv_blk_job_t *job = &q_st->jobs[b][jidx];
@@ -591,34 +526,27 @@ static int sme2_prepare_supertile_neon(const neon_page_source_t *src,
 
                 for (int q = 0; q < nq; ++q) {
                     job->scale_q[q] = 0.0f;
-                    q_st->saved_rmax[b][jidx][q] = cur_rmax[q];
+                    q_st->saved_rmax[b][jidx][q] = (float)cur_rmax[q];
                 }
 
                 uint8_t wq_lo[LUT_KV_SME2_Q_TILE][16] __attribute__((aligned(64)));
                 uint8_t wq_hi[LUT_KV_SME2_Q_TILE][16] __attribute__((aligned(64)));
                 uint32_t nz_mask = 0;
 
-                #pragma clang loop unroll(disable)
                 for (int ai = 0; ai < na; ++ai) {
                     int q = active_qs[ai];
-                    const float *us = u_scores[q];
-                    float32x4_t adj0 = vaddq_f32(vld1q_f32(us +  0), ev[0]);
-                    float32x4_t adj1 = vaddq_f32(vld1q_f32(us +  4), ev[1]);
-                    float32x4_t adj2 = vaddq_f32(vld1q_f32(us +  8), ev[2]);
-                    float32x4_t adj3 = vaddq_f32(vld1q_f32(us + 12), ev[3]);
-                    float32x4_t adj4 = vaddq_f32(vld1q_f32(us + 16), ev[4]);
-                    float32x4_t adj5 = vaddq_f32(vld1q_f32(us + 20), ev[5]);
-                    float32x4_t adj6 = vaddq_f32(vld1q_f32(us + 24), ev[6]);
-                    float32x4_t adj7 = vaddq_f32(vld1q_f32(us + 28), ev[7]);
-                    float32x4_t vm0  = vmaxq_f32(vmaxq_f32(adj0, adj1), vmaxq_f32(adj2, adj3));
-                    float32x4_t vm1  = vmaxq_f32(vmaxq_f32(adj4, adj5), vmaxq_f32(adj6, adj7));
-                    float p_tilde    = vmaxvq_f32(vmaxq_f32(vm0, vm1));
-                    if (p_tilde > -1e20f) {
-                        int e_tb = floor_exp_mxfp4(p_tilde);
-                        float32x4_t ad_lo[4] = { adj0, adj1, adj2, adj3 };
-                        float32x4_t ad_hi[4] = { adj4, adj5, adj6, adj7 };
-                        uint8x16_t w_lo = neon_weights16(lut, ad_lo, (float)e_tb);
-                        uint8x16_t w_hi = neon_weights16(lut, ad_hi, (float)e_tb);
+                    const int16_t *us = u_scores[q];
+                    int16x8_t adj0 = vbslq_s16(zm0, vninf16, vmaxq_s16(vqaddq_s16(vld1q_s16(us +  0), ev0), vmin_act));
+                    int16x8_t adj1 = vbslq_s16(zm1, vninf16, vmaxq_s16(vqaddq_s16(vld1q_s16(us +  8), ev1), vmin_act));
+                    int16x8_t adj2 = vbslq_s16(zm2, vninf16, vmaxq_s16(vqaddq_s16(vld1q_s16(us + 16), ev2), vmin_act));
+                    int16x8_t adj3 = vbslq_s16(zm3, vninf16, vmaxq_s16(vqaddq_s16(vld1q_s16(us + 24), ev3), vmin_act));
+
+                    int16_t p_tilde = vmaxvq_s16(vmaxq_s16(vmaxq_s16(adj0, adj1), vmaxq_s16(adj2, adj3)));
+                    if (p_tilde != INT16_MIN) {
+                        int e_tb = floor_exp_idx28((int32_t)p_tilde);
+                        int16_t bias_tb = (int16_t)(28 * e_tb - 58);
+                        uint8x16_t w_lo = neon_weights16_idx28(lut, adj0, adj1, bias_tb, m0);
+                        uint8x16_t w_hi = neon_weights16_idx28(lut, adj2, adj3, bias_tb, m1);
                         if (vmaxvq_u8(vorrq_u8(w_lo, w_hi))) {
                             vst1q_u8(wq_lo[q], w_lo);
                             vst1q_u8(wq_hi[q], w_hi);
@@ -671,13 +599,13 @@ static int sme2_prepare_supertile_neon(const neon_page_source_t *src,
     }
 
     for (int q = 0; q < nq; ++q) {
-        if (init_rmax[q] > -INFINITY && cur_rmax[q] > init_rmax[q]) {
-            float alpha = exp2f(init_rmax[q] - cur_rmax[q]);
+        if (init_has[q] && cur_has[q] && cur_rmax[q] > init_rmax[q]) {
+            float alpha = exp2f((float)((int32_t)init_rmax[q] - (int32_t)cur_rmax[q]) * (1.0f / 28.0f));
             for (int j = 0; j < LUT_KV_D_HEAD; j += 4) {
                 vst1q_f32(parts[q].acc + j, vmulq_n_f32(vld1q_f32(parts[q].acc + j), alpha));
             }
         }
-        parts[q].row_max     = cur_rmax[q];
+        parts[q].row_max     = cur_has[q] ? ((float)cur_rmax[q] * (1.0f / 28.0f)) : -INFINITY;
         parts[q].denominator = cur_denom[q];
     }
 
@@ -687,8 +615,10 @@ static int sme2_prepare_supertile_neon(const neon_page_source_t *src,
             int nj = q_st->njobs[b];
             for (int j = 0; j < nj; ++j) {
                 for (int q = 0; q < nq; ++q) {
-                    if (q_st->jobs[b][j].scale_q[q] != 0.0f && q_st->saved_rmax[b][j][q] < cur_rmax[q]) {
-                        q_st->jobs[b][j].scale_q[q] *= exp2f(q_st->saved_rmax[b][j][q] - cur_rmax[q]);
+                    float cur_rm_f = (float)cur_rmax[q];
+                    if (q_st->jobs[b][j].scale_q[q] != 0.0f && q_st->saved_rmax[b][j][q] < cur_rm_f) {
+                        q_st->jobs[b][j].scale_q[q] *=
+                            exp2f((q_st->saved_rmax[b][j][q] - cur_rm_f) * (1.0f / 28.0f));
                     }
                 }
             }
@@ -707,16 +637,16 @@ static void sme2_page_range(const neon_page_source_t *src,
                             float tau,
                             lut_kv_partial_t *parts,
                             lut_kv_profile_t *prof) {
+    if (n_q == 1) {
+        neon_page_range(src, pq, 1, start, end, tau, parts, prof);
+        return;
+    }
+
     const neon_exp_table_t lut = {
         vld1q_u8_x4(g_exp2_mxfp4_lut),
         vld1q_u8_x4(g_exp2_mxfp4_lut + 64)
     };
-    if (n_q == 1) {
-        for (int p = start; p < end; ++p) {
-            neon_attend_page(src, p, pq, &lut, tau, parts, prof);
-        }
-        return;
-    }
+    const int32_t tau_idx28 = blasst_tau_to_idx28(tau);
 
     uint8_t zt_v_lut[64] __attribute__((aligned(64)));
     for (int i = 0; i < 16; ++i) {
@@ -728,22 +658,24 @@ static void sme2_page_range(const neon_page_source_t *src,
     }
 
     sme2_supertile_queue_t q_st __attribute__((aligned(64)));
-    /* `+1` row padding (`17 * 64 * 4 = 4,352B` stride) prevents 4 KiB L1D set aliasing across `s = 0..15` */
-    float scores_st[LUT_KV_SME2_MAX_SP][LUT_KV_SME2_Q_TILE + 1][64] __attribute__((aligned(64)));
+    /* INT16 scores cut super-tile scratch from 44.5 KiB down to 22.3 KiB (100% L1D-resident!) */
+    int16_t scores_st[LUT_KV_SME2_MAX_SP][LUT_KV_SME2_Q_TILE + 1][64] __attribute__((aligned(64)));
 
     int super_pages = (n_q <= 8) ? 16 : 8;
     for (int p0 = start; p0 < end; p0 += super_pages) {
         int p1 = (p0 + super_pages < end) ? (p0 + super_pages) : end;
         for (int qb = 0; qb < n_q; qb += LUT_KV_SME2_Q_TILE) {
             int nq = (n_q - qb < LUT_KV_SME2_Q_TILE) ? (n_q - qb) : LUT_KV_SME2_Q_TILE;
-            int total_jobs = sme2_prepare_supertile_neon(src, pq + qb, nq, p0, p1, &lut, tau,
-                                                         parts + qb, prof, scores_st, &q_st);
+            int total_jobs = sme2_prepare_supertile_neon_idx28(src, pq + qb, nq, p0, p1,
+                                                               &lut, tau_idx28, parts + qb,
+                                                               prof, scores_st, &q_st);
             if (total_jobs > 0) {
                 sme2_flush_supertile_dispatch(&q_st, nq, parts + qb, zt_v_lut);
             }
         }
     }
 }
+
 
 static int decode_sme2(const lut_kv_cache_t *cache,
                        const float *q_in,

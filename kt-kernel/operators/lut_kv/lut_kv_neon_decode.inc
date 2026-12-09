@@ -19,85 +19,215 @@ typedef struct {
 
 #define NEON_INLINE static inline LUT_KV_TARGET_NEON __attribute__((always_inline))
 
-NEON_INLINE uint8x16_t neon_lut_sum(uint8x16_t codes, uint8x16_t lut) {
-    uint8x16_t lo = vqtbl1q_u8(lut, vandq_u8(codes, vdupq_n_u8(15)));
-    uint8x16_t hi = vqtbl1q_u8(lut, vshrq_n_u8(codes, 4));
-    return vaddq_u8(lo, vshlq_n_u8(hi, 1));  /* maximum 84 + 2*84 = 252 */
+NEON_INLINE uint8x16_t neon_lut_sum(uint8x16_t codes, uint8x16_t lut_lo, uint8x16_t lut_hi) {
+    uint8x16_t lo = vqtbl1q_u8(lut_lo, vandq_u8(codes, vdupq_n_u8(15)));
+    uint8x16_t hi = vqtbl1q_u8(lut_hi, vshrq_n_u8(codes, 4));
+    return vaddq_u8(lo, hi);  /* maximum 126 + 126 = 252 */
 }
 
 NEON_INLINE void neon_scale_scores(float32x4_t dst[2], uint16x8_t sum,
-                                    const uint16_t *scales, float qscale) {
+                                   const uint16_t *scales, float qscale) {
     int16x8_t z = vreinterpretq_s16_u16(vsubq_u16(sum, vdupq_n_u16(1008)));
     float16x8_t hs = vreinterpretq_f16_u16(vld1q_u16(scales));
     float32x4_t z0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(z)));
     float32x4_t z1 = vcvtq_f32_s32(vmovl_high_s16(z));
-    /* A single ULP can select a different softmax code. Round the product
-     * before adding it, as in the ARM scalar scorer. The register barriers
-     * prevent contraction and emit no instructions. */
-    float32x4_t product0 = vmulq_f32(z0, vmulq_n_f32(vcvt_f32_f16(vget_low_f16(hs)), qscale));
-    __asm__("" : "+w"(product0));
-    dst[0] = vaddq_f32(dst[0], product0);
-    float32x4_t product1 = vmulq_f32(z1, vmulq_n_f32(vcvt_f32_f16(vget_high_f16(hs)), qscale));
-    __asm__("" : "+w"(product1));
-    dst[1] = vaddq_f32(dst[1], product1);
+    dst[0] = vfmaq_f32(dst[0], z0, vmulq_n_f32(vcvt_f32_f16(vget_low_f16(hs)), qscale));
+    dst[1] = vfmaq_f32(dst[1], z1, vmulq_n_f32(vcvt_f32_f16(vget_high_f16(hs)), qscale));
+}
+
+NEON_INLINE void neon_update_max(lut_kv_partial_t *part, float peak) {
+    if (part->row_max > -INFINITY) {
+        float alpha = exp2f(part->row_max - peak);
+        part->denominator *= alpha;
+        for (int j = 0; j < LUT_KV_D_HEAD; j += 4)
+            vst1q_f32(part->acc + j, vmulq_n_f32(vld1q_f32(part->acc + j), alpha));
+    }
+    part->row_max = peak;
+}
+
+
+enum { LUT_KV_NEON_Q_TILE = 8 };
+
+static const uint8_t k_neon_iota32[32] __attribute__((aligned(32))) = {
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+};
+
+NEON_INLINE int16x8_t neon_f32x8_to_s16_idx28(float32x4_t lo, float32x4_t hi) {
+    int16x8_t s = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(lo)),
+                               vqmovn_s32(vcvtnq_s32_f32(hi)));
+    return vmaxq_s16(s, vdupq_n_s16(-32767));
+}
+
+NEON_INLINE void neon_accum_scaled_pre_f32(float32x4_t dst[2],
+                                           uint16x8_t sum,
+                                           float32x4_t hs_lo,
+                                           float32x4_t hs_hi,
+                                           float qscale) {
+    int16x8_t z = vreinterpretq_s16_u16(vsubq_u16(sum, vdupq_n_u16(1008)));
+    float32x4_t z0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(z)));
+    float32x4_t z1 = vcvtq_f32_s32(vmovl_high_s16(z));
+    dst[0] = vfmaq_f32(dst[0], z0, vmulq_n_f32(hs_lo, qscale));
+    dst[1] = vfmaq_f32(dst[1], z1, vmulq_n_f32(hs_hi, qscale));
 }
 
 LUT_KV_TARGET_NEON
-static void neon_score_page(const prepared_q_t *pq, const lut_k_page64_t *kp, float scores[64]) {
+static void neon_score_page_idx28(const prepared_q_t *pq,
+                                  const lut_k_page64_t *kp,
+                                  int16_t scores[64]) {
     for (int t = 0; t < 32; t += 16) {
         float32x4_t even[4] = {0}, odd[4] = {0};
         for (int b = 0; b < 4; ++b) {
             uint16x8_t e0 = vdupq_n_u16(0), e1 = e0, o0 = e0, o1 = e0;
             for (int sg = 0; sg < 8; ++sg) {
-                uint8x16x2_t codes = vld2q_u8(&kp->codes[b][sg][2*t]);
-                uint8x16_t lut = vld1q_u8(pq->lut_u8[b][sg]);
-                uint8x16_t u = neon_lut_sum(codes.val[0], lut);
-                uint8x16_t v = neon_lut_sum(codes.val[1], lut);
+                uint8x16x2_t codes = vld2q_u8(&kp->codes[b][sg][2 * t]);
+                uint8x16_t lut_lo = vld1q_u8(pq->lut_u8[b][2 * sg]);
+                uint8x16_t lut_hi = vld1q_u8(pq->lut_u8[b][2 * sg + 1]);
+                uint8x16_t u = neon_lut_sum(codes.val[0], lut_lo, lut_hi);
+                uint8x16_t v = neon_lut_sum(codes.val[1], lut_lo, lut_hi);
                 e0 = vaddw_u8(e0, vget_low_u8(u));
                 e1 = vaddw_high_u8(e1, u);
                 o0 = vaddw_u8(o0, vget_low_u8(v));
                 o1 = vaddw_high_u8(o1, v);
             }
             const uint16_t *hs = &kp->half_scales[b][t];
-            float ls = pq->lut_scale_log2[b];
+            float ls = pq->lut_scale_idx28[b];
             neon_scale_scores(even, e0, hs, ls);
             neon_scale_scores(even + 2, e1, hs + 8, ls);
             neon_scale_scores(odd, o0, hs + 32, ls);
             neon_scale_scores(odd + 2, o1, hs + 40, ls);
         }
-        for (int i = 0; i < 4; ++i) {
-            vst1q_f32(scores + t + 4*i, even[i]);
-            vst1q_f32(scores + t + 32 + 4*i, odd[i]);
-        }
+        vst1q_s16(scores + t +  0, neon_f32x8_to_s16_idx28(even[0], even[1]));
+        vst1q_s16(scores + t +  8, neon_f32x8_to_s16_idx28(even[2], even[3]));
+        vst1q_s16(scores + t + 32, neon_f32x8_to_s16_idx28(odd[0],  odd[1]));
+        vst1q_s16(scores + t + 40, neon_f32x8_to_s16_idx28(odd[2],  odd[3]));
     }
 }
 
-NEON_INLINE uint16x4_t neon_exp_indices(float32x4_t x) {
-    float32x4_t index = vfmaq_n_f32(vdupq_n_f32(58.0f), x, 28.0f);
-    return vqmovun_s32(vcvtnq_s32_f32(index));
+/* Score 2 GQA queries simultaneously on one K-page, sharing K-page loads, `vld2q_u8`
+ * even/odd deinterleave, nibble mask/shift unpacking, and FP16->FP32 RMS scale widening
+ * across queries while outputting compact `int16_t` `idx28` lookup coordinates.
+ */
+LUT_KV_TARGET_NEON
+static void neon_score_page_2q_idx28(const prepared_q_t *pq2,
+                                     const lut_k_page64_t *kp,
+                                     int16_t scores0[64],
+                                     int16_t scores1[64]) {
+    const uint8x16_t mask15 = vdupq_n_u8(15);
+    for (int t = 0; t < 32; t += 16) {
+        float32x4_t ev0[4] = {0}, od0[4] = {0};
+        float32x4_t ev1[4] = {0}, od1[4] = {0};
+
+        for (int b = 0; b < 4; ++b) {
+            uint16x8_t e0_0 = vdupq_n_u16(0), e1_0 = e0_0, o0_0 = e0_0, o1_0 = e0_0;
+            uint16x8_t e0_1 = e0_0,           e1_1 = e0_0, o0_1 = e0_0, o1_1 = e0_0;
+
+            for (int sg = 0; sg < 8; ++sg) {
+                uint8x16x2_t codes = vld2q_u8(&kp->codes[b][sg][2 * t]);
+                uint8x16_t ce_lo = vandq_u8(codes.val[0], mask15);
+                uint8x16_t ce_hi = vshrq_n_u8(codes.val[0], 4);
+                uint8x16_t co_lo = vandq_u8(codes.val[1], mask15);
+                uint8x16_t co_hi = vshrq_n_u8(codes.val[1], 4);
+
+                uint8x16_t l0_lo = vld1q_u8(pq2[0].lut_u8[b][2 * sg]);
+                uint8x16_t l0_hi = vld1q_u8(pq2[0].lut_u8[b][2 * sg + 1]);
+                uint8x16_t u0 = vaddq_u8(vqtbl1q_u8(l0_lo, ce_lo), vqtbl1q_u8(l0_hi, ce_hi));
+                uint8x16_t v0 = vaddq_u8(vqtbl1q_u8(l0_lo, co_lo), vqtbl1q_u8(l0_hi, co_hi));
+                e0_0 = vaddw_u8(e0_0, vget_low_u8(u0)); e1_0 = vaddw_high_u8(e1_0, u0);
+                o0_0 = vaddw_u8(o0_0, vget_low_u8(v0)); o1_0 = vaddw_high_u8(o1_0, v0);
+
+                uint8x16_t l1_lo = vld1q_u8(pq2[1].lut_u8[b][2 * sg]);
+                uint8x16_t l1_hi = vld1q_u8(pq2[1].lut_u8[b][2 * sg + 1]);
+                uint8x16_t u1 = vaddq_u8(vqtbl1q_u8(l1_lo, ce_lo), vqtbl1q_u8(l1_hi, ce_hi));
+                uint8x16_t v1 = vaddq_u8(vqtbl1q_u8(l1_lo, co_lo), vqtbl1q_u8(l1_hi, co_hi));
+                e0_1 = vaddw_u8(e0_1, vget_low_u8(u1)); e1_1 = vaddw_high_u8(e1_1, u1);
+                o0_1 = vaddw_u8(o0_1, vget_low_u8(v1)); o1_1 = vaddw_high_u8(o1_1, v1);
+            }
+
+            const uint16_t *hs = &kp->half_scales[b][t];
+            float16x8_t h_e0 = vreinterpretq_f16_u16(vld1q_u16(hs +  0));
+            float16x8_t h_e1 = vreinterpretq_f16_u16(vld1q_u16(hs +  8));
+            float16x8_t h_o0 = vreinterpretq_f16_u16(vld1q_u16(hs + 32));
+            float16x8_t h_o1 = vreinterpretq_f16_u16(vld1q_u16(hs + 40));
+
+            float32x4_t f_e00 = vcvt_f32_f16(vget_low_f16(h_e0)), f_e01 = vcvt_f32_f16(vget_high_f16(h_e0));
+            float32x4_t f_e10 = vcvt_f32_f16(vget_low_f16(h_e1)), f_e11 = vcvt_f32_f16(vget_high_f16(h_e1));
+            float32x4_t f_o00 = vcvt_f32_f16(vget_low_f16(h_o0)), f_o01 = vcvt_f32_f16(vget_high_f16(h_o0));
+            float32x4_t f_o10 = vcvt_f32_f16(vget_low_f16(h_o1)), f_o11 = vcvt_f32_f16(vget_high_f16(h_o1));
+
+            float ls0 = pq2[0].lut_scale_idx28[b];
+            neon_accum_scaled_pre_f32(ev0 + 0, e0_0, f_e00, f_e01, ls0);
+            neon_accum_scaled_pre_f32(ev0 + 2, e1_0, f_e10, f_e11, ls0);
+            neon_accum_scaled_pre_f32(od0 + 0, o0_0, f_o00, f_o01, ls0);
+            neon_accum_scaled_pre_f32(od0 + 2, o1_0, f_o10, f_o11, ls0);
+
+            float ls1 = pq2[1].lut_scale_idx28[b];
+            neon_accum_scaled_pre_f32(ev1 + 0, e0_1, f_e00, f_e01, ls1);
+            neon_accum_scaled_pre_f32(ev1 + 2, e1_1, f_e10, f_e11, ls1);
+            neon_accum_scaled_pre_f32(od1 + 0, o0_1, f_o00, f_o01, ls1);
+            neon_accum_scaled_pre_f32(od1 + 2, o1_1, f_o10, f_o11, ls1);
+        }
+
+        vst1q_s16(scores0 + t +  0, neon_f32x8_to_s16_idx28(ev0[0], ev0[1]));
+        vst1q_s16(scores0 + t +  8, neon_f32x8_to_s16_idx28(ev0[2], ev0[3]));
+        vst1q_s16(scores0 + t + 32, neon_f32x8_to_s16_idx28(od0[0], od0[1]));
+        vst1q_s16(scores0 + t + 40, neon_f32x8_to_s16_idx28(od0[2], od0[3]));
+
+        vst1q_s16(scores1 + t +  0, neon_f32x8_to_s16_idx28(ev1[0], ev1[1]));
+        vst1q_s16(scores1 + t +  8, neon_f32x8_to_s16_idx28(ev1[2], ev1[3]));
+        vst1q_s16(scores1 + t + 32, neon_f32x8_to_s16_idx28(od1[0], od1[1]));
+        vst1q_s16(scores1 + t + 40, neon_f32x8_to_s16_idx28(od1[2], od1[3]));
+    }
 }
 
-/* Invalid scores are -infinity. Saturating conversion maps them to index 0,
- * whose table entry is zero. UE8M0 zeroes use the same mask in the numerator. */
-NEON_INLINE uint8x16_t neon_weights16(const neon_exp_table_t *lut,
-                                      const float32x4_t x[4], float bias) {
-    uint16x4_t i0 = neon_exp_indices(vsubq_f32(x[0], vdupq_n_f32(bias)));
-    uint16x4_t i1 = neon_exp_indices(vsubq_f32(x[1], vdupq_n_f32(bias)));
-    uint16x4_t i2 = neon_exp_indices(vsubq_f32(x[2], vdupq_n_f32(bias)));
-    uint16x4_t i3 = neon_exp_indices(vsubq_f32(x[3], vdupq_n_f32(bias)));
-    uint8x16_t idx = vcombine_u8(vqmovn_u16(vcombine_u16(i0,i1)), vqmovn_u16(vcombine_u16(i2,i3)));
+NEON_INLINE void neon_valid_mask32(int valid_cnt, uint8x16_t *m_lo, uint8x16_t *m_hi) {
+    if (__builtin_expect(valid_cnt >= 32, 1)) {
+        *m_lo = vdupq_n_u8(0xFFu);
+        *m_hi = vdupq_n_u8(0xFFu);
+    } else {
+        uint8x16_t vc = vdupq_n_u8((uint8_t)valid_cnt);
+        *m_lo = vcgtq_u8(vc, vld1q_u8(k_neon_iota32));
+        *m_hi = vcgtq_u8(vc, vld1q_u8(k_neon_iota32 + 16));
+    }
+}
+
+/* Pure-integer `int16 -> uint8 -> 128B MXFP4 LUT` (0 floating-point instructions!). */
+NEON_INLINE uint8x16_t neon_weights16_idx28(const neon_exp_table_t *lut,
+                                            int16x8_t x_lo,
+                                            int16x8_t x_hi,
+                                            int16_t bias28,
+                                            uint8x16_t valid_mask) {
+    int16x8_t vb = vdupq_n_s16(bias28);
+    uint8x16_t idx = vcombine_u8(vqmovun_s16(vqsubq_s16(x_lo, vb)),
+                                 vqmovun_s16(vqsubq_s16(x_hi, vb)));
     idx = vminq_u8(idx, vdupq_n_u8(127));
-    return vqtbx4q_u8(vqtbl4q_u8(lut->lo, idx), lut->hi, vsubq_u8(idx, vdupq_n_u8(64)));
+    uint8x16_t w = vqtbx4q_u8(vqtbl4q_u8(lut->lo, idx),
+                              lut->hi,
+                              vsubq_u8(idx, vdupq_n_u8(64)));
+    return vandq_u8(w, valid_mask);
 }
 
-NEON_INLINE float32x4_t neon_add_exponent(float32x4_t score, uint32x4_t exp, float row_max) {
-    int32x4_t offset = vsubq_s32(vreinterpretq_s32_u32(exp), vdupq_n_s32(127));
-    float32x4_t adjusted = vaddq_f32(vsubq_f32(score, vdupq_n_f32(row_max)), vcvtq_f32_s32(offset));
-    return vbslq_f32(vceqq_u32(exp, vdupq_n_u32(0)), vdupq_n_f32(-INFINITY), adjusted);
+NEON_INLINE int16_t neon_max32_i16(const int16_t *scores) {
+    int16x8_t m0 = vmaxq_s16(vld1q_s16(scores +  0), vld1q_s16(scores +  8));
+    int16x8_t m1 = vmaxq_s16(vld1q_s16(scores + 16), vld1q_s16(scores + 24));
+    return vmaxvq_s16(vmaxq_s16(m0, m1));
 }
 
-/* Clang 14 hides the lane intrinsic when the translation unit targets
- * baseline Armv8-A, even inside a DotProd target function. */
+NEON_INLINE void neon_update_max_idx28(lut_kv_partial_t *part,
+                                       int *has_max,
+                                       int16_t *rmax_i16,
+                                       int16_t peak_i16) {
+    if (*has_max) {
+        float alpha = exp2f((float)((int32_t)(*rmax_i16) - (int32_t)peak_i16) * (1.0f / 28.0f));
+        part->denominator *= alpha;
+        for (int j = 0; j < LUT_KV_D_HEAD; j += 4)
+            vst1q_f32(part->acc + j, vmulq_n_f32(vld1q_f32(part->acc + j), alpha));
+    } else {
+        *has_max = 1;
+    }
+    *rmax_i16 = peak_i16;
+}
+
 #if defined(__clang__) && !defined(vdotq_laneq_s32)
 #define NEON_SDOT(acc, values, weights, lane) \
     __asm__("sdot %0.4s, %1.16b, %2.4b[%c3]" \
@@ -111,7 +241,6 @@ NEON_INLINE void neon_dot_channels(const uint8_t qs[4][64], int8x16_t table,
                                    int8x16_t w_lo, int8x16_t w_hi, float scale, float *out) {
     for (int c = 0; c < 16; c += 4) {
         int32x4_t dot = vdupq_n_s32(0);
-        /* SDOT lane is an immediate. The two nibbles hold tokens 16 apart. */
 #define LUT_KV_DOT_LANE(lane) do { \
             uint8x16_t bytes = vld1q_u8(qs[lane] + 4*c); \
             int8x16_t lo = vqtbl1q_s8(table, vandq_u8(bytes, vdupq_n_u8(15))); \
@@ -127,113 +256,371 @@ NEON_INLINE void neon_dot_channels(const uint8_t qs[4][64], int8x16_t table,
         vst1q_f32(out + c, vfmaq_n_f32(vld1q_f32(out + c), vcvtq_f32_s32(dot), scale));
     }
 }
+
+/* Shared-V-unpack multi-query SDOT microkernel for ARMv8.2-A (e.g. Cortex-A78AE on AGX Orin):
+ * Loads and unpacks MXFP4 VNNI nibbles ONCE across `nb` active GQA queries and dual-issues
+ * independent SDOT chains across query pairs `(qi, qi + 1)`.
+ */
+NEON_INLINE void neon_dot_channels_multiq(const uint8_t qs[4][64],
+                                          int8x16_t table,
+                                          const int8x16_t *w_lo,
+                                          const int8x16_t *w_hi,
+                                          const float *scales,
+                                          float * const *outs,
+                                          int nb) {
+    const uint8x16_t m15 = vdupq_n_u8(15);
+    for (int c = 0; c < 16; c += 4) {
+        uint8x16_t b0 = vld1q_u8(qs[0] + 4 * c);
+        uint8x16_t b1 = vld1q_u8(qs[1] + 4 * c);
+        uint8x16_t b2 = vld1q_u8(qs[2] + 4 * c);
+        uint8x16_t b3 = vld1q_u8(qs[3] + 4 * c);
+
+        int8x16_t lo0 = vqtbl1q_s8(table, vandq_u8(b0, m15));
+        int8x16_t hi0 = vqtbl1q_s8(table, vshrq_n_u8(b0, 4));
+        int8x16_t lo1 = vqtbl1q_s8(table, vandq_u8(b1, m15));
+        int8x16_t hi1 = vqtbl1q_s8(table, vshrq_n_u8(b1, 4));
+        int8x16_t lo2 = vqtbl1q_s8(table, vandq_u8(b2, m15));
+        int8x16_t hi2 = vqtbl1q_s8(table, vshrq_n_u8(b2, 4));
+        int8x16_t lo3 = vqtbl1q_s8(table, vandq_u8(b3, m15));
+        int8x16_t hi3 = vqtbl1q_s8(table, vshrq_n_u8(b3, 4));
+
+        int qi = 0;
+        for (; qi + 1 < nb; qi += 2) {
+            int32x4_t d0 = vdupq_n_s32(0), d1 = vdupq_n_s32(0);
+            int8x16_t wlo0 = w_lo[qi],     whi0 = w_hi[qi];
+            int8x16_t wlo1 = w_lo[qi + 1], whi1 = w_hi[qi + 1];
+            NEON_SDOT(d0, lo0, wlo0, 0); NEON_SDOT(d1, lo0, wlo1, 0);
+            NEON_SDOT(d0, hi0, whi0, 0); NEON_SDOT(d1, hi0, whi1, 0);
+            NEON_SDOT(d0, lo1, wlo0, 1); NEON_SDOT(d1, lo1, wlo1, 1);
+            NEON_SDOT(d0, hi1, whi0, 1); NEON_SDOT(d1, hi1, whi1, 1);
+            NEON_SDOT(d0, lo2, wlo0, 2); NEON_SDOT(d1, lo2, wlo1, 2);
+            NEON_SDOT(d0, hi2, whi0, 2); NEON_SDOT(d1, hi2, whi1, 2);
+            NEON_SDOT(d0, lo3, wlo0, 3); NEON_SDOT(d1, lo3, wlo1, 3);
+            NEON_SDOT(d0, hi3, whi0, 3); NEON_SDOT(d1, hi3, whi1, 3);
+            float *o0 = outs[qi] + c;
+            float *o1 = outs[qi + 1] + c;
+            vst1q_f32(o0, vfmaq_n_f32(vld1q_f32(o0), vcvtq_f32_s32(d0), scales[qi]));
+            vst1q_f32(o1, vfmaq_n_f32(vld1q_f32(o1), vcvtq_f32_s32(d1), scales[qi + 1]));
+        }
+        if (qi < nb) {
+            int32x4_t d0 = vdupq_n_s32(0);
+            int8x16_t wlo0 = w_lo[qi], whi0 = w_hi[qi];
+            NEON_SDOT(d0, lo0, wlo0, 0); NEON_SDOT(d0, hi0, whi0, 0);
+            NEON_SDOT(d0, lo1, wlo0, 1); NEON_SDOT(d0, hi1, whi0, 1);
+            NEON_SDOT(d0, lo2, wlo0, 2); NEON_SDOT(d0, hi2, whi0, 2);
+            NEON_SDOT(d0, lo3, wlo0, 3); NEON_SDOT(d0, hi3, whi0, 3);
+            float *o0 = outs[qi] + c;
+            vst1q_f32(o0, vfmaq_n_f32(vld1q_f32(o0), vcvtq_f32_s32(d0), scales[qi]));
+        }
+    }
+}
 #undef NEON_SDOT
 
 LUT_KV_TARGET_NEON
-static void neon_eval_sub(const float scores[32], float peak, const lut_v_page64_t *vp,
-                          int sub, const neon_exp_table_t *lut, lut_kv_partial_t *part) {
-    float32x4_t s[8];
-    for (int i = 0; i < 8; ++i) s[i] = vld1q_f32(scores + 4*i);
-    int e_p = floor_exp_mxfp4(peak - part->row_max);
-    float bias = part->row_max + (float)e_p;
-    uint8x16_t w0 = neon_weights16(lut, s, bias);
-    uint8x16_t w1 = neon_weights16(lut, s + 4, bias);
-    int sum = vaddlvq_u8(vaddq_u8(w0, w1));
+static void neon_eval_sub_idx28(const int16_t scores[32],
+                                int valid_cnt,
+                                int16_t peak_i16,
+                                int16_t rmax_i16,
+                                const lut_v_page64_t *vp,
+                                int sub,
+                                const neon_exp_table_t *lut,
+                                lut_kv_partial_t *part) {
+    uint8x16_t valid_lo, valid_hi;
+    neon_valid_mask32(valid_cnt, &valid_lo, &valid_hi);
+
+    const int16x8_t vrmax = vdupq_n_s16(rmax_i16);
+    int16x8_t u0 = vqsubq_s16(vld1q_s16(scores +  0), vrmax);
+    int16x8_t u1 = vqsubq_s16(vld1q_s16(scores +  8), vrmax);
+    int16x8_t u2 = vqsubq_s16(vld1q_s16(scores + 16), vrmax);
+    int16x8_t u3 = vqsubq_s16(vld1q_s16(scores + 24), vrmax);
+
+    int e_p = floor_exp_idx28((int32_t)peak_i16 - (int32_t)rmax_i16);
+    int16_t bias_p = (int16_t)(28 * e_p - 58);
+    uint8x16_t w0 = neon_weights16_idx28(lut, u0, u1, bias_p, valid_lo);
+    uint8x16_t w1 = neon_weights16_idx28(lut, u2, u3, bias_p, valid_hi);
+    int sum = (int)vaddlvq_u8(vaddq_u8(w0, w1));
     if (!sum) return;
-    part->denominator += ldexpf((float)sum, e_p - 1);
+    part->denominator += fast_ldexp_sum_f32(sum, e_p - 1);
 
-    int8x16_t table = vld1q_s8(k_lut_s8_twice);
+    const int8x16_t   table    = vld1q_s8(k_lut_s8_twice);
+    const uint8x16_t  vz8      = vdupq_n_u8(0);
+    const uint16x8_t  vz16     = vdupq_n_u16(0);
+    const int16x8_t   v127     = vdupq_n_s16(127);
+    const int16x8_t   vmin_act = vdupq_n_s16(-32767);
+    const int16x8_t   vninf16  = vdupq_n_s16(INT16_MIN);
+
     for (int b = 0; b < 4; ++b) {
-        float32x4_t adjusted[8], vmax = vdupq_n_f32(-INFINITY);
-        for (int half = 0; half < 2; ++half) {
-            uint8x16_t exps = vld1q_u8(vp->exp[sub][b] + half*16);
-            uint16x8_t low = vmovl_u8(vget_low_u8(exps));
-            uint16x8_t high = vmovl_high_u8(exps);
-            int i = half*4;
-            adjusted[i]   = neon_add_exponent(s[i], vmovl_u16(vget_low_u16(low)), part->row_max);
-            adjusted[i+1] = neon_add_exponent(s[i+1], vmovl_high_u16(low), part->row_max);
-            adjusted[i+2] = neon_add_exponent(s[i+2], vmovl_u16(vget_low_u16(high)), part->row_max);
-            adjusted[i+3] = neon_add_exponent(s[i+3], vmovl_high_u16(high), part->row_max);
-            vmax = vmaxq_f32(vmax, vmaxq_f32(vmaxq_f32(adjusted[i], adjusted[i+1]),
-                                             vmaxq_f32(adjusted[i+2], adjusted[i+3])));
-        }
-        float p_tilde = vmaxvq_f32(vmax);
-        if (!(p_tilde > -1e20f)) continue;
-        int e_tb = floor_exp_mxfp4(p_tilde);
-        uint8x16_t w_lo = neon_weights16(lut, adjusted, (float)e_tb);
-        uint8x16_t w_hi = neon_weights16(lut, adjusted + 4, (float)e_tb);
+        uint8x16_t ex0 = vld1q_u8(vp->exp[sub][b] +  0);
+        uint8x16_t ex1 = vld1q_u8(vp->exp[sub][b] + 16);
+        uint8x16_t m0  = vandq_u8(vcgtq_u8(ex0, vz8), valid_lo);
+        uint8x16_t m1  = vandq_u8(vcgtq_u8(ex1, vz8), valid_hi);
+
+        int16x8_t ev0 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ex0))),  v127), 28);
+        int16x8_t ev1 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(ex0)),          v127), 28);
+        int16x8_t ev2 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ex1))),  v127), 28);
+        int16x8_t ev3 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(ex1)),          v127), 28);
+
+        int16x8_t adj0 = vbslq_s16(vceqq_u16(vmovl_u8(vget_low_u8(m0)), vz16), vninf16,
+                                   vmaxq_s16(vqaddq_s16(u0, ev0), vmin_act));
+        int16x8_t adj1 = vbslq_s16(vceqq_u16(vmovl_high_u8(m0),         vz16), vninf16,
+                                   vmaxq_s16(vqaddq_s16(u1, ev1), vmin_act));
+        int16x8_t adj2 = vbslq_s16(vceqq_u16(vmovl_u8(vget_low_u8(m1)), vz16), vninf16,
+                                   vmaxq_s16(vqaddq_s16(u2, ev2), vmin_act));
+        int16x8_t adj3 = vbslq_s16(vceqq_u16(vmovl_high_u8(m1),         vz16), vninf16,
+                                   vmaxq_s16(vqaddq_s16(u3, ev3), vmin_act));
+
+        int16_t p_tilde = vmaxvq_s16(vmaxq_s16(vmaxq_s16(adj0, adj1), vmaxq_s16(adj2, adj3)));
+        if (p_tilde == INT16_MIN) continue;
+
+        int e_tb = floor_exp_idx28((int32_t)p_tilde);
+        int16_t bias_tb = (int16_t)(28 * e_tb - 58);
+        uint8x16_t w_lo = neon_weights16_idx28(lut, adj0, adj1, bias_tb, m0);
+        uint8x16_t w_hi = neon_weights16_idx28(lut, adj2, adj3, bias_tb, m1);
         if (!vmaxvq_u8(vorrq_u8(w_lo, w_hi))) continue;
-        float scale = ldexpf(1.0f, e_tb - 2);
-        for (int dp = 2*b; dp < 2*b + 2; ++dp)
+
+        float scale = fast_pow2i_f32(e_tb - 2);
+        for (int dp = 2 * b; dp < 2 * b + 2; ++dp)
             neon_dot_channels(vp->qs[sub][dp], table, vreinterpretq_s8_u8(w_lo),
-                              vreinterpretq_s8_u8(w_hi), scale, part->acc + dp*16);
+                              vreinterpretq_s8_u8(w_hi), scale, part->acc + dp * 16);
     }
-}
-
-NEON_INLINE float neon_max32(const float *scores) {
-    float32x4_t m = vld1q_f32(scores);
-    for (int t = 4; t < 32; t += 4) m = vmaxq_f32(m, vld1q_f32(scores + t));
-    return vmaxvq_f32(m);
-}
-
-NEON_INLINE void neon_update_max(lut_kv_partial_t *part, float peak) {
-    if (part->row_max > -INFINITY) {
-        float alpha = exp2f(part->row_max - peak);
-        part->denominator *= alpha;
-        for (int j = 0; j < LUT_KV_D_HEAD; j += 4)
-            vst1q_f32(part->acc + j, vmulq_n_f32(vld1q_f32(part->acc + j), alpha));
-    }
-    part->row_max = peak;
 }
 
 LUT_KV_TARGET_NEON
-static void neon_attend_page(const neon_page_source_t *src, int p, const prepared_q_t *pq,
-                             const neon_exp_table_t *lut, float tau, lut_kv_partial_t *part,
-                             lut_kv_profile_t *prof) {
+static void neon_attend_page_1q_idx28(const neon_page_source_t *src,
+                                      int p,
+                                      const prepared_q_t *pq,
+                                      const neon_exp_table_t *lut,
+                                      int32_t tau_idx28,
+                                      lut_kv_partial_t *part,
+                                      int *has_max,
+                                      int16_t *rmax_i16,
+                                      lut_kv_profile_t *prof) {
     int phys = src->table ? src->table[p] : p;
     int count = 64;
-    if (src->tokens && src->tokens - 64*p < count) count = src->tokens - 64*p;
-    float scores[64];
+    if (src->tokens && src->tokens - 64 * p < count) count = src->tokens - 64 * p;
+    int16_t scores[64] __attribute__((aligned(64)));
     const float *raw;
     int raw_count;
     if (p < src->packed_pages) {
-        neon_score_page(pq, src->k + phys, scores);
+        neon_score_page_idx28(pq, src->k + phys, scores);
         raw = src->k_sink;
-        raw_count = (p == 0 && raw) ? src->sink_len : 0;
+        raw_count = (p == 0 && raw) ? (src->sink_len < count ? src->sink_len : count) : 0;
     } else {
-        raw = src->k_tail + (size_t)(p - src->packed_pages)*64*LUT_KV_D_HEAD;
+        raw = src->k_tail + (size_t)(p - src->packed_pages) * 64 * LUT_KV_D_HEAD;
         raw_count = count;
     }
     for (int t = 0; t < raw_count; ++t) {
-        /* Keep the scalar score summation order near pruning/LUT boundaries. */
-        const float *kr = raw + (size_t)t*LUT_KV_D_HEAD;
+        const float *kr = raw + (size_t)t * LUT_KV_D_HEAD;
         float dot = 0.0f;
-        for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq->q_raw_scaled[j] * kr[j];
-        scores[t] = dot - pq->q_mu_log2;
+        for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq->q_raw_scaled_idx28[j] * kr[j];
+        scores[t] = float_idx28_to_i16_sat(dot - pq->q_mu_idx28);
     }
-    for (int t = count; t < 64; ++t) scores[t] = -INFINITY;
-    float peaks[2] = {neon_max32(scores), neon_max32(scores + 32)};
+    for (int t = count; t < 64; ++t) scores[t] = INT16_MIN;
+
+    int cnt_arr[2] = { count < 32 ? count : 32, count > 32 ? (count - 32) : 0 };
+    int16_t peaks[2] = {
+        neon_max32_i16(scores),
+        cnt_arr[1] > 0 ? neon_max32_i16(scores + 32) : (int16_t)INT16_MIN
+    };
+    int16_t page_max = (cnt_arr[1] > 0 && peaks[1] > peaks[0]) ? peaks[1] : peaks[0];
     int groups = count > 32 ? 2 : 1;
     if (prof) {
         ++prof->pages_total;
-        prof->groups_total += groups;
+        prof->groups_total += (uint64_t)groups;
     }
-    if (part->row_max > -INFINITY && fmaxf(peaks[0], peaks[1]) - part->row_max < tau) {
+    if (*has_max && ((int32_t)page_max - (int32_t)(*rmax_i16)) < tau_idx28) {
         if (prof) {
             ++prof->pages_skipped;
-            prof->groups_skipped += groups;
+            prof->groups_skipped += (uint64_t)groups;
         }
         return;
     }
     for (int sub = 0; sub < groups; ++sub) {
-        float peak = peaks[sub];
-        if (peak > part->row_max) {
-            neon_update_max(part, peak);
-        } else if (peak - part->row_max < tau) {
+        int16_t peak = peaks[sub];
+        if (!(*has_max) || peak > *rmax_i16) {
+            neon_update_max_idx28(part, has_max, rmax_i16, peak);
+        } else if (((int32_t)peak - (int32_t)(*rmax_i16)) < tau_idx28) {
             if (prof) ++prof->groups_skipped;
             continue;
         }
-        neon_eval_sub(scores + sub*32, peak, src->v + phys, sub, lut, part);
+        neon_eval_sub_idx28(scores + sub * 32, cnt_arr[sub], peak, *rmax_i16,
+                            src->v + phys, sub, lut, part);
+    }
+}
+
+LUT_KV_TARGET_NEON
+static void neon_attend_page_multiq_idx28(const neon_page_source_t *src,
+                                          int p,
+                                          const prepared_q_t *pq,
+                                          int nq,
+                                          const neon_exp_table_t *lut,
+                                          int32_t tau_idx28,
+                                          lut_kv_partial_t *parts,
+                                          int *has_max,
+                                          int16_t *rmax_i16,
+                                          lut_kv_profile_t *prof) {
+    int phys = src->table ? src->table[p] : p;
+    int count = 64;
+    if (src->tokens && src->tokens - 64 * p < count) count = src->tokens - 64 * p;
+    int groups = count > 32 ? 2 : 1;
+    int cnt_arr[2] = { count < 32 ? count : 32, count > 32 ? (count - 32) : 0 };
+
+    int16_t scores[LUT_KV_NEON_Q_TILE][64] __attribute__((aligned(64)));
+    int16_t peaks[LUT_KV_NEON_Q_TILE][2];
+    int     page_active[LUT_KV_NEON_Q_TILE];
+    int     any_page_active = 0;
+
+    if (p < src->packed_pages) {
+        int q = 0;
+        for (; q + 2 <= nq; q += 2) {
+            neon_score_page_2q_idx28(pq + q, src->k + phys, scores[q], scores[q + 1]);
+        }
+        for (; q < nq; ++q) {
+            neon_score_page_idx28(pq + q, src->k + phys, scores[q]);
+        }
+    }
+
+    const float *raw = (p < src->packed_pages)
+                           ? src->k_sink
+                           : (src->k_tail + (size_t)(p - src->packed_pages) * 64 * LUT_KV_D_HEAD);
+    int raw_count = (p < src->packed_pages)
+                        ? ((p == 0 && raw) ? (src->sink_len < count ? src->sink_len : count) : 0)
+                        : count;
+
+    for (int q = 0; q < nq; ++q) {
+        for (int t = 0; t < raw_count; ++t) {
+            const float *kr = raw + (size_t)t * LUT_KV_D_HEAD;
+            float dot = 0.0f;
+            for (int j = 0; j < LUT_KV_D_HEAD; ++j) dot += pq[q].q_raw_scaled_idx28[j] * kr[j];
+            scores[q][t] = float_idx28_to_i16_sat(dot - pq[q].q_mu_idx28);
+        }
+        for (int t = count; t < 64; ++t) scores[q][t] = INT16_MIN;
+
+        peaks[q][0] = neon_max32_i16(scores[q]);
+        peaks[q][1] = cnt_arr[1] > 0 ? neon_max32_i16(scores[q] + 32) : (int16_t)INT16_MIN;
+        int16_t page_max = (cnt_arr[1] > 0 && peaks[q][1] > peaks[q][0]) ? peaks[q][1] : peaks[q][0];
+
+        if (prof) {
+            ++prof->pages_total;
+            prof->groups_total += (uint64_t)groups;
+        }
+        if (has_max[q] && ((int32_t)page_max - (int32_t)rmax_i16[q]) < tau_idx28) {
+            if (prof) {
+                ++prof->pages_skipped;
+                prof->groups_skipped += (uint64_t)groups;
+            }
+            page_active[q] = 0;
+        } else {
+            page_active[q] = 1;
+            any_page_active = 1;
+        }
+    }
+
+    if (!any_page_active) return;
+
+    const lut_v_page64_t *vp = src->v + phys;
+    const int8x16_t  v_table  = vld1q_s8(k_lut_s8_twice);
+    const uint8x16_t vz8      = vdupq_n_u8(0);
+    const uint16x8_t vz16     = vdupq_n_u16(0);
+    const int16x8_t  v127     = vdupq_n_s16(127);
+    const int16x8_t  vmin_act = vdupq_n_s16(-32767);
+    const int16x8_t  vninf16  = vdupq_n_s16(INT16_MIN);
+
+    for (int sub = 0; sub < groups; ++sub) {
+        uint8x16_t valid_lo, valid_hi;
+        neon_valid_mask32(cnt_arr[sub], &valid_lo, &valid_hi);
+
+        int       active_qs[LUT_KV_NEON_Q_TILE];
+        int16x8_t u_shifted[LUT_KV_NEON_Q_TILE][4];
+        int       na = 0;
+
+        for (int q = 0; q < nq; ++q) {
+            if (!page_active[q]) continue;
+            int16_t peak = peaks[q][sub];
+
+            if (!has_max[q] || peak > rmax_i16[q]) {
+                neon_update_max_idx28(parts + q, &has_max[q], &rmax_i16[q], peak);
+            } else if (((int32_t)peak - (int32_t)rmax_i16[q]) < tau_idx28) {
+                if (prof) ++prof->groups_skipped;
+                continue;
+            }
+
+            const int16_t *sq = scores[q] + sub * 32;
+            const int16x8_t vrm = vdupq_n_s16(rmax_i16[q]);
+            int16x8_t u0 = vqsubq_s16(vld1q_s16(sq +  0), vrm);
+            int16x8_t u1 = vqsubq_s16(vld1q_s16(sq +  8), vrm);
+            int16x8_t u2 = vqsubq_s16(vld1q_s16(sq + 16), vrm);
+            int16x8_t u3 = vqsubq_s16(vld1q_s16(sq + 24), vrm);
+
+            int e_p = floor_exp_idx28((int32_t)peak - (int32_t)rmax_i16[q]);
+            int16_t bias_p = (int16_t)(28 * e_p - 58);
+            uint8x16_t w0 = neon_weights16_idx28(lut, u0, u1, bias_p, valid_lo);
+            uint8x16_t w1 = neon_weights16_idx28(lut, u2, u3, bias_p, valid_hi);
+            int sum = (int)vaddlvq_u8(vaddq_u8(w0, w1));
+            if (!sum) continue;
+            parts[q].denominator += fast_ldexp_sum_f32(sum, e_p - 1);
+
+            u_shifted[na][0] = u0;
+            u_shifted[na][1] = u1;
+            u_shifted[na][2] = u2;
+            u_shifted[na][3] = u3;
+            active_qs[na++] = q;
+        }
+
+        if (na == 0) continue;
+
+        for (int b = 0; b < 4; ++b) {
+            uint8x16_t ex0 = vld1q_u8(vp->exp[sub][b] +  0);
+            uint8x16_t ex1 = vld1q_u8(vp->exp[sub][b] + 16);
+            uint8x16_t m0  = vandq_u8(vcgtq_u8(ex0, vz8), valid_lo);
+            uint8x16_t m1  = vandq_u8(vcgtq_u8(ex1, vz8), valid_hi);
+
+            int16x8_t ev0 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ex0))), v127), 28);
+            int16x8_t ev1 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(ex0)),         v127), 28);
+            int16x8_t ev2 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ex1))), v127), 28);
+            int16x8_t ev3 = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(ex1)),         v127), 28);
+
+            uint16x8_t zm0 = vceqq_u16(vmovl_u8(vget_low_u8(m0)), vz16);
+            uint16x8_t zm1 = vceqq_u16(vmovl_high_u8(m0),         vz16);
+            uint16x8_t zm2 = vceqq_u16(vmovl_u8(vget_low_u8(m1)), vz16);
+            uint16x8_t zm3 = vceqq_u16(vmovl_high_u8(m1),         vz16);
+
+            int8x16_t w_lo_arr[LUT_KV_NEON_Q_TILE];
+            int8x16_t w_hi_arr[LUT_KV_NEON_Q_TILE];
+            float     blk_scales[LUT_KV_NEON_Q_TILE];
+            float    *outs_even[LUT_KV_NEON_Q_TILE];
+            float    *outs_odd[LUT_KV_NEON_Q_TILE];
+            int       nb = 0;
+
+            for (int ai = 0; ai < na; ++ai) {
+                int q = active_qs[ai];
+                int16x8_t adj0 = vbslq_s16(zm0, vninf16, vmaxq_s16(vqaddq_s16(u_shifted[ai][0], ev0), vmin_act));
+                int16x8_t adj1 = vbslq_s16(zm1, vninf16, vmaxq_s16(vqaddq_s16(u_shifted[ai][1], ev1), vmin_act));
+                int16x8_t adj2 = vbslq_s16(zm2, vninf16, vmaxq_s16(vqaddq_s16(u_shifted[ai][2], ev2), vmin_act));
+                int16x8_t adj3 = vbslq_s16(zm3, vninf16, vmaxq_s16(vqaddq_s16(u_shifted[ai][3], ev3), vmin_act));
+
+                int16_t p_tilde = vmaxvq_s16(vmaxq_s16(vmaxq_s16(adj0, adj1), vmaxq_s16(adj2, adj3)));
+                if (p_tilde == INT16_MIN) continue;
+
+                int e_tb = floor_exp_idx28((int32_t)p_tilde);
+                int16_t bias_tb = (int16_t)(28 * e_tb - 58);
+                uint8x16_t wl = neon_weights16_idx28(lut, adj0, adj1, bias_tb, m0);
+                uint8x16_t wh = neon_weights16_idx28(lut, adj2, adj3, bias_tb, m1);
+                if (!vmaxvq_u8(vorrq_u8(wl, wh))) continue;
+
+                w_lo_arr[nb]   = vreinterpretq_s8_u8(wl);
+                w_hi_arr[nb]   = vreinterpretq_s8_u8(wh);
+                blk_scales[nb] = fast_pow2i_f32(e_tb - 2);
+                outs_even[nb]  = parts[q].acc + (2 * b) * 16;
+                outs_odd[nb]   = parts[q].acc + (2 * b + 1) * 16;
+                ++nb;
+            }
+
+            if (nb == 0) continue;
+
+            neon_dot_channels_multiq(vp->qs[sub][2 * b],     v_table, w_lo_arr, w_hi_arr, blk_scales, outs_even, nb);
+            neon_dot_channels_multiq(vp->qs[sub][2 * b + 1], v_table, w_lo_arr, w_hi_arr, blk_scales, outs_odd,  nb);
+        }
     }
 }
 
@@ -243,17 +630,61 @@ static void neon_page_range(const neon_page_source_t *src, const prepared_q_t *p
                             lut_kv_profile_t *prof) {
     const neon_exp_table_t lut = { vld1q_u8_x4(g_exp2_mxfp4_lut),
                                    vld1q_u8_x4(g_exp2_mxfp4_lut + 64) };
+    const int32_t tau_idx28 = blasst_tau_to_idx28(tau);
+
     if (n_q == 1) {
+        int has_max = 0;
+        int16_t rmax_i16 = 0;
+        partial_init_idx28_state(parts, &has_max, &rmax_i16);
         for (int p = start; p < end; ++p)
-            neon_attend_page(src, p, pq, &lut, tau, parts, prof);
+            neon_attend_page_1q_idx28(src, p, pq, &lut, tau_idx28, parts, &has_max, &rmax_i16, prof);
+        parts->row_max = has_max ? ((float)rmax_i16 * (1.0f / 28.0f)) : -INFINITY;
         return;
     }
-    for (int sp = start; sp < end;) {
-        int next = end - sp < 2 ? end : sp + 2;
-        for (int q = 0; q < n_q; ++q)
-            for (int p = sp; p < next; ++p)
-                neon_attend_page(src, p, pq + q, &lut, tau, parts + q, prof);
-        sp = next;
+
+    if (n_q <= LUT_KV_NEON_Q_TILE) {
+        int has_max[LUT_KV_NEON_Q_TILE];
+        int16_t rmax_i16[LUT_KV_NEON_Q_TILE];
+        for (int q = 0; q < n_q; ++q) {
+            partial_init_idx28_state(parts + q, &has_max[q], &rmax_i16[q]);
+        }
+        for (int p = start; p < end; ++p) {
+            neon_attend_page_multiq_idx28(src, p, pq, n_q, &lut, tau_idx28,
+                                          parts, has_max, rmax_i16, prof);
+        }
+        for (int q = 0; q < n_q; ++q) {
+            parts[q].row_max = has_max[q] ? ((float)rmax_i16[q] * (1.0f / 28.0f)) : -INFINITY;
+        }
+        return;
+    }
+
+    /* For large multi-query bundles (`9..64` queries), keep 16 KV pages (`110.6 KiB`) warm in
+     * private L2 across 8-query GQA tiles while sharing K & V unpacks within each 8-query tile.
+     */
+    for (int l2p = start; l2p < end; l2p += 16) {
+        int l2_end = end - l2p < 16 ? end : l2p + 16;
+        for (int qb = 0; qb < n_q; qb += LUT_KV_NEON_Q_TILE) {
+            int q_cnt = (n_q - qb < LUT_KV_NEON_Q_TILE) ? (n_q - qb) : LUT_KV_NEON_Q_TILE;
+            int has_max[LUT_KV_NEON_Q_TILE];
+            int16_t rmax_i16[LUT_KV_NEON_Q_TILE];
+            for (int q = 0; q < q_cnt; ++q) {
+                partial_init_idx28_state(parts + qb + q, &has_max[q], &rmax_i16[q]);
+            }
+            if (q_cnt == 1) {
+                for (int p = l2p; p < l2_end; ++p) {
+                    neon_attend_page_1q_idx28(src, p, pq + qb, &lut, tau_idx28,
+                                              parts + qb, &has_max[0], &rmax_i16[0], prof);
+                }
+            } else {
+                for (int p = l2p; p < l2_end; ++p) {
+                    neon_attend_page_multiq_idx28(src, p, pq + qb, q_cnt, &lut, tau_idx28,
+                                                  parts + qb, has_max, rmax_i16, prof);
+                }
+            }
+            for (int q = 0; q < q_cnt; ++q) {
+                parts[qb + q].row_max = has_max[q] ? ((float)rmax_i16[q] * (1.0f / 28.0f)) : -INFINITY;
+            }
+        }
     }
 }
 
@@ -269,26 +700,27 @@ static int decode_neon(const lut_kv_cache_t *cache, const float *q_in, int n_q, 
     };
     int pages = 1 + (cache->l_kv - 1) / 64;
     for (int base = 0; base < n_q;) {
-        enum { tile = 8 };
+        enum { tile = LUT_KV_NEON_Q_TILE };
         prepared_q_t pq[tile];
         lut_kv_partial_t parts[tile];
         int nq = n_q - base < tile ? n_q - base : tile;
         for (int q = 0; q < nq; ++q) {
-            prepare_query_lut(cache, q_in + (size_t)(base + q)*LUT_KV_D_HEAD, scale, pq + q);
+            prepare_query_lut(cache, q_in + (size_t)(base + q) * LUT_KV_D_HEAD, scale, pq + q);
             lut_kv_partial_init(parts + q);
         }
         neon_page_range(&src, pq, nq, 0, pages, tau, parts, prof);
         for (int q = 0; q < nq; ++q) {
             float inv = parts[q].denominator > 0.0f ? 1.0f / parts[q].denominator : 0.0f;
-            float *row = out + (size_t)(base + q)*LUT_KV_D_HEAD;
+            float *row = out + (size_t)(base + q) * LUT_KV_D_HEAD;
             for (int j = 0; j < LUT_KV_D_HEAD; j += 4)
                 vst1q_f32(row + j, vmulq_n_f32(vld1q_f32(parts[q].acc + j), inv));
         }
         base += nq;
     }
-    if (prof) prof->total_us = (now_seconds() - start)*1e6;
+    if (prof) prof->total_us = (now_seconds() - start) * 1e6;
     return 0;
 }
+
 
 LUT_KV_TARGET_NEON
 static void neon_raw_tail(const float *k, const float *v, int count, const prepared_q_t *pq,

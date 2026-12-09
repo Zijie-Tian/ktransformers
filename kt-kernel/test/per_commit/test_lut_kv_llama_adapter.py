@@ -92,7 +92,7 @@ def test_fused_append_and_forward_and_crop():
     q_h, kv_h = 32, 8
     scale = 1.0 / math.sqrt(128.0)
 
-    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(2, q_h, kv_h, 16, 0, 0.0, 1, ci.backend_)
+    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(2, q_h, kv_h, 16, 0.0, 1, ci.backend_)
     assert cfg.page_size == 128
     op = kt_kernel_ext.lut_kv.TP_LUT_KV(cfg)
     pt = torch.tensor([5, 1, 9, 3, 7, 2], dtype=torch.int32).contiguous()
@@ -104,7 +104,7 @@ def test_fused_append_and_forward_and_crop():
     q_steps = torch.randn((4, q_h, 128), generator=g, dtype=torch.bfloat16).contiguous()
 
     for layer in (0, 1):
-        op.calibrate_layer(layer, k_all[:kv_init].data_ptr(), kv_init, kt_kernel_ext.lut_kv.LUTKVDtype.BF16, q_steps.data_ptr(), 4)
+        op.calibrate_layer(layer, k_all[:kv_init].data_ptr(), kv_init, kt_kernel_ext.lut_kv.LUTKVDtype.BF16)
         op.append_kv(layer, k_all[:kv_init].data_ptr(), v_all[:kv_init].data_ptr(), kv_init, pt.data_ptr(), 0, kt_kernel_ext.lut_kv.LUTKVDtype.BF16)
 
     for step in range(4):
