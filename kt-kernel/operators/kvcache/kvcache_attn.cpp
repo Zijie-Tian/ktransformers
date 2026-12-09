@@ -15,6 +15,15 @@
 #include "kvcache.h"
 #include "llamafile/sgemm.h"
 
+namespace {
+constexpr float kLseUninitSentinel = -1e30f;
+
+inline float safe_logaddexp(float a, float b) {
+  float m = (a > b) ? a : b;
+  return m + std::log(std::exp(a - m) + std::exp(b - m));
+}
+}  // namespace
+
 void KVCache::attention_kvhead_(const uint16_t* q_in_data, ggml_fp16_t* output, float* attn_lse, int batch_size,
                                 WorkerPool* backend) {
   // Timer start
@@ -134,9 +143,8 @@ void KVCache::attention_kvhead_(const uint16_t* q_in_data, ggml_fp16_t* output, 
         int cur_head_id = thread_cur_head_idx_[thread_id].second;
         if (batch_id == cur_batch_idx && head_id == cur_head_id) {
           for (int i = 0; i < n_gqa_; i++) {
-            float new_attn_lse = thread_local_cur_attn_lse_[thread_id][i] +
-                                 std::log(1.0 + std::exp(thread_local_attn_lse_[thread_id][i] -
-                                                         thread_local_cur_attn_lse_[thread_id][i]));
+            float new_attn_lse =
+                safe_logaddexp(thread_local_cur_attn_lse_[thread_id][i], thread_local_attn_lse_[thread_id][i]);
             ggml_vec_scale_f32(config_.head_dim, thread_local_cur_output_fp32_[thread_id].data() + i * config_.head_dim,
                                std::exp(thread_local_cur_attn_lse_[thread_id][i] - new_attn_lse));
             ggml_vec_scale_f32(config_.head_dim, thread_local_output_fp32_[thread_id].data() + i * config_.head_dim,
@@ -151,7 +159,7 @@ void KVCache::attention_kvhead_(const uint16_t* q_in_data, ggml_fp16_t* output, 
           if (cur_batch_idx != -1) {
             mutex_[cur_batch_idx][cur_head_id]->lock();
             for (int i = 0; i < n_gqa_; i++) {
-              if (std::abs(attn_lse_[cur_batch_idx][cur_head_id][i]) < 1e-6) {
+              if (attn_lse_[cur_batch_idx][cur_head_id][i] <= -1e29f) {
                 attn_lse_[cur_batch_idx][cur_head_id][i] = thread_local_cur_attn_lse_[thread_id][i];
                 for (int j = 0; j < config_.head_dim; j++) {
                   output_fp32_[cur_batch_idx][cur_head_id][i * config_.head_dim + j] =
@@ -159,9 +167,8 @@ void KVCache::attention_kvhead_(const uint16_t* q_in_data, ggml_fp16_t* output, 
                 }
                 continue;
               }
-              float new_attn_lse = attn_lse_[cur_batch_idx][cur_head_id][i] +
-                                   std::log(1.0 + std::exp(thread_local_cur_attn_lse_[thread_id][i] -
-                                                           attn_lse_[cur_batch_idx][cur_head_id][i]));
+              float new_attn_lse =
+                  safe_logaddexp(attn_lse_[cur_batch_idx][cur_head_id][i], thread_local_cur_attn_lse_[thread_id][i]);
               ggml_vec_scale_f32(config_.head_dim,
                                  output_fp32_[cur_batch_idx][cur_head_id].data() + i * config_.head_dim,
                                  std::exp(attn_lse_[cur_batch_idx][cur_head_id][i] - new_attn_lse));
@@ -195,7 +202,7 @@ void KVCache::attention_kvhead_(const uint16_t* q_in_data, ggml_fp16_t* output, 
           mutex_[cur_batch_idx][cur_head_id]->lock();
           for (int i = 0; i < n_gqa_; i++) {
             float new_attn_lse;
-            if (std::abs(attn_lse_[cur_batch_idx][cur_head_id][i]) < 1e-6) {
+            if (attn_lse_[cur_batch_idx][cur_head_id][i] <= -1e29f) {
               attn_lse_[cur_batch_idx][cur_head_id][i] = thread_local_cur_attn_lse_[thread_id][i];
               for (int j = 0; j < config_.head_dim; j++) {
                 output_fp32_[cur_batch_idx][cur_head_id][i * config_.head_dim + j] =
@@ -203,9 +210,8 @@ void KVCache::attention_kvhead_(const uint16_t* q_in_data, ggml_fp16_t* output, 
               }
               continue;
             }
-            new_attn_lse = attn_lse_[cur_batch_idx][cur_head_id][i] +
-                           std::log(1.0 + std::exp(thread_local_cur_attn_lse_[thread_id][i] -
-                                                   attn_lse_[cur_batch_idx][cur_head_id][i]));
+            new_attn_lse =
+                safe_logaddexp(attn_lse_[cur_batch_idx][cur_head_id][i], thread_local_cur_attn_lse_[thread_id][i]);
             ggml_vec_scale_f32(config_.head_dim, output_fp32_[cur_batch_idx][cur_head_id].data() + i * config_.head_dim,
                                std::exp(attn_lse_[cur_batch_idx][cur_head_id][i] - new_attn_lse));
             ggml_vec_scale_f32(config_.head_dim, thread_local_cur_output_fp32_[thread_id].data() + i * config_.head_dim,
@@ -359,9 +365,8 @@ void KVCache::attention_layer_(const uint16_t* q_in_data, ggml_fp16_t* output, f
         int cur_head_id = thread_cur_head_idx_[thread_id].second;
         if (batch_id == cur_batch_idx && head_id == cur_head_id) {
           for (int i = 0; i < n_gqa_; i++) {
-            float new_attn_lse = thread_local_cur_attn_lse_[thread_id][i] +
-                                 std::log(1.0 + std::exp(thread_local_attn_lse_[thread_id][i] -
-                                                         thread_local_cur_attn_lse_[thread_id][i]));
+            float new_attn_lse =
+                safe_logaddexp(thread_local_cur_attn_lse_[thread_id][i], thread_local_attn_lse_[thread_id][i]);
             ggml_vec_scale_f32(config_.head_dim, thread_local_cur_output_fp32_[thread_id].data() + i * config_.head_dim,
                                std::exp(thread_local_cur_attn_lse_[thread_id][i] - new_attn_lse));
             ggml_vec_scale_f32(config_.head_dim, thread_local_output_fp32_[thread_id].data() + i * config_.head_dim,
@@ -376,7 +381,7 @@ void KVCache::attention_layer_(const uint16_t* q_in_data, ggml_fp16_t* output, f
           if (cur_batch_idx != -1) {
             mutex_[cur_batch_idx][cur_head_id]->lock();
             for (int i = 0; i < n_gqa_; i++) {
-              if (std::abs(attn_lse_[cur_batch_idx][cur_head_id][i]) < 1e-6) {
+              if (attn_lse_[cur_batch_idx][cur_head_id][i] <= -1e29f) {
                 attn_lse_[cur_batch_idx][cur_head_id][i] = thread_local_cur_attn_lse_[thread_id][i];
                 for (int j = 0; j < config_.head_dim; j++) {
                   output_fp32_[cur_batch_idx][cur_head_id][i * config_.head_dim + j] =
@@ -384,9 +389,8 @@ void KVCache::attention_layer_(const uint16_t* q_in_data, ggml_fp16_t* output, f
                 }
                 continue;
               }
-              float new_attn_lse = attn_lse_[cur_batch_idx][cur_head_id][i] +
-                                   std::log(1.0 + std::exp(thread_local_cur_attn_lse_[thread_id][i] -
-                                                           attn_lse_[cur_batch_idx][cur_head_id][i]));
+              float new_attn_lse =
+                  safe_logaddexp(attn_lse_[cur_batch_idx][cur_head_id][i], thread_local_cur_attn_lse_[thread_id][i]);
               ggml_vec_scale_f32(config_.head_dim,
                                  output_fp32_[cur_batch_idx][cur_head_id].data() + i * config_.head_dim,
                                  std::exp(attn_lse_[cur_batch_idx][cur_head_id][i] - new_attn_lse));
@@ -420,7 +424,7 @@ void KVCache::attention_layer_(const uint16_t* q_in_data, ggml_fp16_t* output, f
           mutex_[cur_batch_idx][cur_head_id]->lock();
           for (int i = 0; i < n_gqa_; i++) {
             float new_attn_lse;
-            if (std::abs(attn_lse_[cur_batch_idx][cur_head_id][i]) < 1e-6) {
+            if (attn_lse_[cur_batch_idx][cur_head_id][i] <= -1e29f) {
               attn_lse_[cur_batch_idx][cur_head_id][i] = thread_local_cur_attn_lse_[thread_id][i];
               for (int j = 0; j < config_.head_dim; j++) {
                 output_fp32_[cur_batch_idx][cur_head_id][i * config_.head_dim + j] =
@@ -428,9 +432,8 @@ void KVCache::attention_layer_(const uint16_t* q_in_data, ggml_fp16_t* output, f
               }
               continue;
             }
-            new_attn_lse = attn_lse_[cur_batch_idx][cur_head_id][i] +
-                           std::log(1.0 + std::exp(thread_local_cur_attn_lse_[thread_id][i] -
-                                                   attn_lse_[cur_batch_idx][cur_head_id][i]));
+            new_attn_lse =
+                safe_logaddexp(attn_lse_[cur_batch_idx][cur_head_id][i], thread_local_cur_attn_lse_[thread_id][i]);
             ggml_vec_scale_f32(config_.head_dim, output_fp32_[cur_batch_idx][cur_head_id].data() + i * config_.head_dim,
                                std::exp(attn_lse_[cur_batch_idx][cur_head_id][i] - new_attn_lse));
             ggml_vec_scale_f32(config_.head_dim, thread_local_cur_output_fp32_[thread_id].data() + i * config_.head_dim,
@@ -569,7 +572,7 @@ void KVCache::attn_initialize_layer_(int batch_size, int layer_idx, int* block_t
         output_fp32_[batch_idx][i][j] = 0;
       }
       for (int j = 0; j < n_gqa_; j++) {
-        attn_lse_[batch_idx][i][j] = 0;
+        attn_lse_[batch_idx][i][j] = kLseUninitSentinel;
       }
     }
     // clear top_similar_block_
@@ -967,9 +970,8 @@ void KVCache::calculate_sparsity_layer_(const uint16_t* q_in_data, float* attn_s
         int cur_head_id = thread_cur_head_idx_[thread_id].second;
         if (batch_id == cur_batch_idx && head_id == cur_head_id) {
           for (int i = 0; i < n_gqa_; i++) {
-            float new_attn_lse = thread_local_cur_attn_lse_[thread_id][i] +
-                                 std::log(1.0 + std::exp(thread_local_attn_lse_[thread_id][i] -
-                                                         thread_local_cur_attn_lse_[thread_id][i]));
+            float new_attn_lse =
+                safe_logaddexp(thread_local_cur_attn_lse_[thread_id][i], thread_local_attn_lse_[thread_id][i]);
             ggml_vec_scale_f32(config_.head_dim, thread_local_cur_output_fp32_[thread_id].data() + i * config_.head_dim,
                                std::exp(thread_local_cur_attn_lse_[thread_id][i] - new_attn_lse));
             ggml_vec_scale_f32(config_.head_dim, thread_local_output_fp32_[thread_id].data() + i * config_.head_dim,
@@ -984,7 +986,7 @@ void KVCache::calculate_sparsity_layer_(const uint16_t* q_in_data, float* attn_s
           if (cur_batch_idx != -1) {
             mutex_[cur_batch_idx][cur_head_id]->lock();
             for (int i = 0; i < n_gqa_; i++) {
-              if (std::abs(attn_lse_[cur_batch_idx][cur_head_id][i]) < 1e-6) {
+              if (attn_lse_[cur_batch_idx][cur_head_id][i] <= -1e29f) {
                 attn_lse_[cur_batch_idx][cur_head_id][i] = thread_local_cur_attn_lse_[thread_id][i];
                 for (int j = 0; j < config_.head_dim; j++) {
                   output_fp32_[cur_batch_idx][cur_head_id][i * config_.head_dim + j] =
@@ -992,9 +994,8 @@ void KVCache::calculate_sparsity_layer_(const uint16_t* q_in_data, float* attn_s
                 }
                 continue;
               }
-              float new_attn_lse = attn_lse_[cur_batch_idx][cur_head_id][i] +
-                                   std::log(1.0 + std::exp(thread_local_cur_attn_lse_[thread_id][i] -
-                                                           attn_lse_[cur_batch_idx][cur_head_id][i]));
+              float new_attn_lse =
+                  safe_logaddexp(attn_lse_[cur_batch_idx][cur_head_id][i], thread_local_cur_attn_lse_[thread_id][i]);
               ggml_vec_scale_f32(config_.head_dim,
                                  output_fp32_[cur_batch_idx][cur_head_id].data() + i * config_.head_dim,
                                  std::exp(attn_lse_[cur_batch_idx][cur_head_id][i] - new_attn_lse));
@@ -1028,7 +1029,7 @@ void KVCache::calculate_sparsity_layer_(const uint16_t* q_in_data, float* attn_s
           mutex_[cur_batch_idx][cur_head_id]->lock();
           for (int i = 0; i < n_gqa_; i++) {
             float new_attn_lse;
-            if (std::abs(attn_lse_[cur_batch_idx][cur_head_id][i]) < 1e-6) {
+            if (attn_lse_[cur_batch_idx][cur_head_id][i] <= -1e29f) {
               attn_lse_[cur_batch_idx][cur_head_id][i] = thread_local_cur_attn_lse_[thread_id][i];
               for (int j = 0; j < config_.head_dim; j++) {
                 output_fp32_[cur_batch_idx][cur_head_id][i * config_.head_dim + j] =
@@ -1036,9 +1037,8 @@ void KVCache::calculate_sparsity_layer_(const uint16_t* q_in_data, float* attn_s
               }
               continue;
             }
-            new_attn_lse = attn_lse_[cur_batch_idx][cur_head_id][i] +
-                           std::log(1.0 + std::exp(thread_local_cur_attn_lse_[thread_id][i] -
-                                                   attn_lse_[cur_batch_idx][cur_head_id][i]));
+            new_attn_lse =
+                safe_logaddexp(attn_lse_[cur_batch_idx][cur_head_id][i], thread_local_cur_attn_lse_[thread_id][i]);
             ggml_vec_scale_f32(config_.head_dim, output_fp32_[cur_batch_idx][cur_head_id].data() + i * config_.head_dim,
                                std::exp(attn_lse_[cur_batch_idx][cur_head_id][i] - new_attn_lse));
             ggml_vec_scale_f32(config_.head_dim, thread_local_cur_output_fp32_[thread_id].data() + i * config_.head_dim,
@@ -1081,7 +1081,7 @@ void KVCache::attn_initialize_kvhead_(int batch_size, int layer_idx, int* block_
         output_fp32_[batch_idx][i][j] = 0;
       }
       for (int j = 0; j < n_gqa_; j++) {
-        attn_lse_[batch_idx][i][j] = 0;
+        attn_lse_[batch_idx][i][j] = kLseUninitSentinel;
       }
     }
 
@@ -1293,9 +1293,8 @@ void KVCache::calculate_sparsity_kvhead_(const uint16_t* q_in_data, float* attn_
         int cur_head_id = thread_cur_head_idx_[thread_id].second;
         if (batch_id == cur_batch_idx && head_id == cur_head_id) {
           for (int i = 0; i < n_gqa_; i++) {
-            float new_attn_lse = thread_local_cur_attn_lse_[thread_id][i] +
-                                 std::log(1.0 + std::exp(thread_local_attn_lse_[thread_id][i] -
-                                                         thread_local_cur_attn_lse_[thread_id][i]));
+            float new_attn_lse =
+                safe_logaddexp(thread_local_cur_attn_lse_[thread_id][i], thread_local_attn_lse_[thread_id][i]);
             ggml_vec_scale_f32(config_.head_dim, thread_local_cur_output_fp32_[thread_id].data() + i * config_.head_dim,
                                std::exp(thread_local_cur_attn_lse_[thread_id][i] - new_attn_lse));
             ggml_vec_scale_f32(config_.head_dim, thread_local_output_fp32_[thread_id].data() + i * config_.head_dim,
@@ -1310,7 +1309,7 @@ void KVCache::calculate_sparsity_kvhead_(const uint16_t* q_in_data, float* attn_
           if (cur_batch_idx != -1) {
             mutex_[cur_batch_idx][cur_head_id]->lock();
             for (int i = 0; i < n_gqa_; i++) {
-              if (std::abs(attn_lse_[cur_batch_idx][cur_head_id][i]) < 1e-6) {
+              if (attn_lse_[cur_batch_idx][cur_head_id][i] <= -1e29f) {
                 attn_lse_[cur_batch_idx][cur_head_id][i] = thread_local_cur_attn_lse_[thread_id][i];
                 for (int j = 0; j < config_.head_dim; j++) {
                   output_fp32_[cur_batch_idx][cur_head_id][i * config_.head_dim + j] =
@@ -1318,9 +1317,8 @@ void KVCache::calculate_sparsity_kvhead_(const uint16_t* q_in_data, float* attn_
                 }
                 continue;
               }
-              float new_attn_lse = attn_lse_[cur_batch_idx][cur_head_id][i] +
-                                   std::log(1.0 + std::exp(thread_local_cur_attn_lse_[thread_id][i] -
-                                                           attn_lse_[cur_batch_idx][cur_head_id][i]));
+              float new_attn_lse =
+                  safe_logaddexp(attn_lse_[cur_batch_idx][cur_head_id][i], thread_local_cur_attn_lse_[thread_id][i]);
               ggml_vec_scale_f32(config_.head_dim,
                                  output_fp32_[cur_batch_idx][cur_head_id].data() + i * config_.head_dim,
                                  std::exp(attn_lse_[cur_batch_idx][cur_head_id][i] - new_attn_lse));
@@ -1354,7 +1352,7 @@ void KVCache::calculate_sparsity_kvhead_(const uint16_t* q_in_data, float* attn_
           mutex_[cur_batch_idx][cur_head_id]->lock();
           for (int i = 0; i < n_gqa_; i++) {
             float new_attn_lse;
-            if (std::abs(attn_lse_[cur_batch_idx][cur_head_id][i]) < 1e-6) {
+            if (attn_lse_[cur_batch_idx][cur_head_id][i] <= -1e29f) {
               attn_lse_[cur_batch_idx][cur_head_id][i] = thread_local_cur_attn_lse_[thread_id][i];
               for (int j = 0; j < config_.head_dim; j++) {
                 output_fp32_[cur_batch_idx][cur_head_id][i * config_.head_dim + j] =
@@ -1362,9 +1360,8 @@ void KVCache::calculate_sparsity_kvhead_(const uint16_t* q_in_data, float* attn_
               }
               continue;
             }
-            new_attn_lse = attn_lse_[cur_batch_idx][cur_head_id][i] +
-                           std::log(1.0 + std::exp(thread_local_cur_attn_lse_[thread_id][i] -
-                                                   attn_lse_[cur_batch_idx][cur_head_id][i]));
+            new_attn_lse =
+                safe_logaddexp(attn_lse_[cur_batch_idx][cur_head_id][i], thread_local_cur_attn_lse_[thread_id][i]);
             ggml_vec_scale_f32(config_.head_dim, output_fp32_[cur_batch_idx][cur_head_id].data() + i * config_.head_dim,
                                std::exp(attn_lse_[cur_batch_idx][cur_head_id][i] - new_attn_lse));
             ggml_vec_scale_f32(config_.head_dim, thread_local_cur_output_fp32_[thread_id].data() + i * config_.head_dim,
@@ -1678,18 +1675,30 @@ void KVCache::attn_with_kvcache_one_block_(int head_dim, int bsz,
       }
     }
 
-    // attn = softmax(attn)
+    // attn = softmax(attn) (max-shifted to prevent FP32 exp overflow on high-logit models)
     for (int i = 0; i < bsz; i++) {
-      float sum_exp = 0;
+      float max_score = kLseUninitSentinel;
       for (int j = 0; j < past_kv_len; j++) {
-        attn_score[i * past_kv_len + j] = std::exp(attn_score[i * past_kv_len + j]);
-        sum_exp += attn_score[i * past_kv_len + j];
+        if (!is_full_attn && !(attn_mask[j / 8] & (1 << (j % 8)))) continue;
+        float s = attn_score[i * past_kv_len + j];
+        if (s > max_score) max_score = s;
       }
+      float sum_exp = 0.0f;
       for (int j = 0; j < past_kv_len; j++) {
-        attn_score[i * past_kv_len + j] /= sum_exp;
+        if (!is_full_attn && !(attn_mask[j / 8] & (1 << (j % 8)))) {
+          attn_score[i * past_kv_len + j] = 0.0f;
+          continue;
+        }
+        float e = std::exp(attn_score[i * past_kv_len + j] - max_score);
+        attn_score[i * past_kv_len + j] = e;
+        sum_exp += e;
+      }
+      float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+      for (int j = 0; j < past_kv_len; j++) {
+        attn_score[i * past_kv_len + j] *= inv_sum;
       }
       if (lse != nullptr) {
-        lse[i] = std::log(sum_exp);
+        lse[i] = (sum_exp > 0.0f) ? (max_score + std::log(sum_exp)) : kLseUninitSentinel;
       }
     }
 
@@ -1805,18 +1814,30 @@ void KVCache::attn_with_kvcache_one_block_(int head_dim, int bsz,
       }
     }
 
-    // attn = softmax(attn)
+    // attn = softmax(attn) (max-shifted to prevent FP32 exp overflow on high-logit models)
     for (int i = 0; i < bsz; i++) {
-      float sum_exp = 0;
+      float max_score = kLseUninitSentinel;
       for (int j = 0; j < past_kv_len; j++) {
-        attn_score[i * past_kv_len + j] = std::exp(attn_score[i * past_kv_len + j]);
-        sum_exp += attn_score[i * past_kv_len + j];
+        if (!is_full_attn && !(attn_mask[j / 8] & (1 << (j % 8)))) continue;
+        float s = attn_score[i * past_kv_len + j];
+        if (s > max_score) max_score = s;
       }
+      float sum_exp = 0.0f;
       for (int j = 0; j < past_kv_len; j++) {
-        attn_score[i * past_kv_len + j] /= sum_exp;
+        if (!is_full_attn && !(attn_mask[j / 8] & (1 << (j % 8)))) {
+          attn_score[i * past_kv_len + j] = 0.0f;
+          continue;
+        }
+        float e = std::exp(attn_score[i * past_kv_len + j] - max_score);
+        attn_score[i * past_kv_len + j] = e;
+        sum_exp += e;
+      }
+      float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+      for (int j = 0; j < past_kv_len; j++) {
+        attn_score[i * past_kv_len + j] *= inv_sum;
       }
       if (lse != nullptr) {
-        lse[i] = std::log(sum_exp);
+        lse[i] = (sum_exp > 0.0f) ? (max_score + std::log(sum_exp)) : kLseUninitSentinel;
       }
     }
 
