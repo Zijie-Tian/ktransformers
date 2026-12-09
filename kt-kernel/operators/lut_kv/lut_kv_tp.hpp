@@ -22,7 +22,7 @@
 
 namespace kt_lut_kv {
 
-constexpr int kMaxDecodeSplits = 16;
+constexpr int kMaxDecodeSplits = 64;
 constexpr int kMaxDecodeQGroup = 8;
 // Multi-core aggregate L2/L3 cache holds <=4K contexts (~3.4 MiB across 8 KV heads);
 // switch multi-core decode from GQA subdivision to GQA-grouped Split-KV at >=8K (128 pages).
@@ -535,40 +535,6 @@ class LUT_KV_TP {
     return (double)tasks / (double)(waves * local_threads);
   }
 
-  int choose_decode_splits(int n_full, bool use_blasst) const {
-    if (!config.enable_split_kv || local_threads <= 1 || local_q_head_num <= 0) return 1;
-    const int min_pages_total = use_blasst ? 32 : 16;
-    if (n_full < min_pages_total) return 1;
-
-    const double base_util = calc_wave_util(local_q_head_num);
-    if (base_util >= 0.95) return 1;
-
-    const int usable_pages = use_blasst ? (n_full - 1) : n_full;
-    const int min_pages_per_split = use_blasst ? 16 : 8;
-    const int max_s = std::min(kt_lut_kv::kMaxDecodeSplits, std::max(1, usable_pages / min_pages_per_split));
-    if (max_s < 2) return 1;
-
-    int best_s = 1;
-    double best_util = base_util;
-    // For BLASST, Step-1 Page-0 seed adds a second dispatch, so require a stronger utilization gain
-    // unless sequence length is long (>= 128 pages = 8K tokens) where the extra dispatch is negligible.
-    const double min_gain = (use_blasst && n_full < 128) ? 0.15 : 0.10;
-
-    for (int s = 2; s <= max_s; ++s) {
-      double u = calc_wave_util(local_q_head_num * s);
-      if (u > best_util + 1e-6) {
-        best_util = u;
-        best_s = s;
-        if (u >= 0.98) break;
-      }
-    }
-
-    if (best_s > 1 && (best_util - base_util) >= min_gain) {
-      return best_s;
-    }
-    return 1;
-  }
-
   DecodePlan choose_decode_plan(int n_full, bool use_blasst) const {
     const int g_max = max_valid_q_group();
     if (local_q_head_num <= 0 || local_threads <= 1) {
@@ -581,67 +547,51 @@ class LUT_KV_TP {
     const int base_groups = local_q_head_num / g_max;
     const double base_util = calc_wave_util(base_groups);
 
-    if (!use_blasst) {
-      if (base_groups >= min_mt_tasks && base_util >= 0.95) {
+    // Design 1 (Long sequence >= 8K tokens / 128 subpages where KV exceeds multi-core L2/L3):
+    // keep the full GQA group fused in L1d (`q_group = g_max`) for BOTH Exact and BLASST so each
+    // KV subpage is streamed from DRAM at most once across sibling Q heads, and split along KV
+    // subpages instead. BLASST targets finer work-stealing waves (`4x-16x local_threads`) so
+    // dynamic work-stealing smoothly load-balances sparse vs dense heads/slices and OS jitter.
+    if (config.enable_split_kv && n_full >= kt_lut_kv::kMultiCoreSplitMinPages) {
+      const int target_waves =
+          !use_blasst ? (n_full >= 8192 ? 8 : (n_full >= 2048 ? 4 : 2))
+                      : (n_full >= 8192 ? 16 : (n_full >= 4096 ? 12 : (n_full >= 2048 ? 8 : (n_full >= 1024 ? 6 : 4))));
+      const int target_tasks = target_waves * local_threads;
+
+      if (!use_blasst && base_groups >= target_tasks && base_util >= 0.95) {
         return {g_max, 1};
       }
 
-      // Design 1 (Long sequence >= 8K tokens / 128 pages where KV exceeds multi-core L2/L3):
-      // keep full GQA group fused in L1d and split along KV pages to provide >= 2 balanced waves.
-      if (config.enable_split_kv && n_full >= kt_lut_kv::kMultiCoreSplitMinPages) {
-        const int min_pages_per_split = 8;
-        const int max_s = std::min(kt_lut_kv::kMaxDecodeSplits, std::max(1, n_full / min_pages_per_split));
+      const int seed_pages = (use_blasst && n_full >= 2) ? 2 : 0;
+      const int usable_pages = std::max(1, n_full - seed_pages);
+      const int min_pages_per_split = use_blasst ? 16 : 8;
+      const int max_s = std::min(kt_lut_kv::kMaxDecodeSplits, std::max(1, usable_pages / min_pages_per_split));
+      if (max_s >= 2) {
         int best_s = 1;
-        double best_score = (base_groups >= min_mt_tasks) ? base_util : -1.0;
+        double best_score = (!use_blasst && base_groups >= target_tasks) ? base_util : -1.0;
         for (int s = 2; s <= max_s; ++s) {
           const int tasks = base_groups * s;
           const double u = calc_wave_util(tasks);
-          const double score = (tasks >= min_mt_tasks) ? u : (u - 0.25);
+          const double score = (tasks >= target_tasks) ? u : ((tasks >= min_mt_tasks) ? (u - 0.08) : (u - 0.25));
           if (score > best_score + 1e-6) {
             best_score = score;
             best_s = s;
-            if (tasks >= min_mt_tasks && u >= 0.98) break;
+            if (tasks >= target_tasks && u >= 0.98) break;
           }
         }
-        if (best_s > 1 && (base_groups < min_mt_tasks || (best_score - base_util) >= 0.10)) {
+        if (best_s > 1 && (use_blasst || base_groups < min_mt_tasks || (best_score - base_util) >= 0.10)) {
           return {g_max, best_s};
         }
       }
-
-      // Design 2 (Short/medium sequence < 8K tokens where KV fits in multi-core L2/L3, or when
-      // Split-KV is disabled): keep n_splits = 1 and subdivide q_group along GQA divisors until
-      // tasks >= 2 * local_threads with high wave utilization.
-      int best_g = g_max;
-      double best_score = (base_groups >= min_mt_tasks) ? base_util : (base_util - 0.25);
-      for (int g = g_max - 1; g >= 1; --g) {
-        if (gqa_ratio % g != 0) continue;
-        const int tasks = local_q_head_num / g;
-        const double u = calc_wave_util(tasks);
-        const double score = (tasks >= min_mt_tasks) ? u : (u - 0.25);
-        if (score > best_score + 0.02) {
-          best_score = score;
-          best_g = g;
-          if (tasks >= min_mt_tasks && u >= 0.98) break;
-        }
-      }
-      return {best_g, 1};
     }
 
-    // BLASST mode: keep multi-split Page-0 Seeded Split-KV unchanged when n_splits >= 2;
-    // reuse grouped single-split execution when n_splits == 1 (preferring >= 2 waves on multi-core).
-    const int blasst_splits = choose_decode_splits(n_full, /*use_blasst=*/true);
-    if (blasst_splits >= 2) {
-      int best_bl_g = g_max;
-      for (int g = g_max; g >= 1; --g) {
-        if (gqa_ratio % g != 0) continue;
-        best_bl_g = g;
-        if ((local_q_head_num / g) * blasst_splits >= min_mt_tasks) break;
-      }
-      return {best_bl_g, blasst_splits};
-    }
     if (base_groups >= min_mt_tasks && base_util >= 0.95) {
       return {g_max, 1};
     }
+
+    // Design 2 (Short/medium sequence < 8K tokens where KV fits in multi-core L2/L3, or when
+    // Split-KV is disabled): keep n_splits = 1 and subdivide q_group along GQA divisors until
+    // tasks >= min_mt_tasks with high wave utilization.
     int best_g = g_max;
     double best_score = (base_groups >= min_mt_tasks) ? base_util : (base_util - 0.25);
     for (int g = g_max - 1; g >= 1; --g) {
@@ -772,9 +722,11 @@ class LUT_KV_TP {
     } else {
       const int n_groups = local_q_head_num / q_group;
       const int total_tasks = n_groups * n_splits;
-      // BLASST mode: Grouped Page-0 Seeded Split-KV!
-      // Step 1: Prepare Q + evaluate logical subpage 0 per GQA group to seed `seed_row_max[lhq]` (strictly causal).
-      auto seed_task = [this, layer_idx, q_in, sp_table, kv_len, scale, tau_log2, n_splits, q_group, dtype](int gid) {
+      // BLASST mode: Grouped Dual-Boundary (Subpage 0 + Last Subpage) Seeded Split-KV!
+      // Step 1: Prepare Q + evaluate both logical subpage 0 (BOS sink) and subpage `n_subpages - 1`
+      // (most recent local window) per GQA group to seed `seed_row_max[lhq]` with a tight causal lower bound.
+      auto seed_task = [this, layer_idx, q_in, sp_table, n_subpages, kv_len, scale, tau_log2, n_splits, q_group,
+                        dtype](int gid) {
         const int lhq0 = gid * q_group;
         const int lhk = lhq0 / gqa_ratio;
         const size_t h_idx = head_index(layer_idx, lhk);
@@ -799,6 +751,10 @@ class LUT_KV_TP {
 
         lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, &pq_decode[lhq0],
                                      q_group, 0, 1, kv_len, tau_log2, local_parts, nullptr);
+        if (n_subpages >= 2) {
+          lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, &pq_decode[lhq0],
+                                       q_group, n_subpages - 1, n_subpages, kv_len, tau_log2, local_parts, nullptr);
+        }
         for (int g = 0; g < q_group; ++g) {
           const int lhq = lhq0 + g;
           split_parts[(size_t)lhq * (size_t)n_splits] = local_parts[g];
@@ -806,14 +762,14 @@ class LUT_KV_TP {
         }
       };
 
-      if (n_groups >= 4 && local_threads > 1) {
+      if (n_groups > 1 && local_threads > 1) {
         subpool->do_work_stealing_job(n_groups, seed_task);
       } else {
         for (int gid = 0; gid < n_groups; ++gid) seed_task(gid);
       }
 
-      // Step 2: Partition remaining subpages `[1 .. n_subpages)` evenly across all `n_splits` splits.
-      const int rem_pages = n_subpages - 1;
+      // Step 2: Partition remaining interior subpages `[1 .. n_subpages - 1)` evenly across all `n_splits` splits.
+      const int rem_pages = (n_subpages >= 2) ? (n_subpages - 2) : 0;
       subpool->do_work_stealing_job(
           total_tasks, [this, layer_idx, sp_table, rem_pages, kv_len, tau_log2, n_splits, q_group, n_groups](int task_id) {
             const int s = task_id / n_groups;
