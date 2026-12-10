@@ -9,6 +9,7 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "lut_kv_config.hpp"
@@ -248,6 +250,69 @@ inline void gather_head_rows_to_f32(const void* tensor_base, int kv_head_num, in
   }
 }
 
+struct alignas(64) AlignedAtomicF32 {
+  std::atomic<uint32_t> bits;
+};
+static_assert(std::is_trivially_destructible<AlignedAtomicF32>::value,
+              "AlignedAtomicF32 must be trivially destructible");
+
+inline float atomic_load_f32(const std::atomic<uint32_t>& a) {
+  uint32_t u = a.load(std::memory_order_relaxed);
+  float f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+inline void atomic_store_f32(std::atomic<uint32_t>& a, float val) {
+  uint32_t u;
+  std::memcpy(&u, &val, sizeof(u));
+  a.store(u, std::memory_order_relaxed);
+}
+
+inline void atomic_max_f32(std::atomic<uint32_t>& a, float val) {
+  uint32_t cur_u = a.load(std::memory_order_relaxed);
+  float cur_f;
+  std::memcpy(&cur_f, &cur_u, sizeof(cur_f));
+  if (!(val > cur_f)) return;
+  uint32_t new_u;
+  std::memcpy(&new_u, &val, sizeof(new_u));
+  while (val > cur_f) {
+    if (a.compare_exchange_weak(cur_u, new_u, std::memory_order_relaxed, std::memory_order_relaxed)) {
+      break;
+    }
+    std::memcpy(&cur_f, &cur_u, sizeof(cur_f));
+  }
+}
+
+// Golden-ratio coprime stride over `[0..m)` so early BLASST Split-KV waves sample uniformly
+// across the full sequence and broadcast interior peaks to remaining splits via `shared_row_max`.
+inline int blasst_coprime_stride(int m) {
+  if (m <= 2) return 1;
+  auto gcd_i = [](int a, int b) {
+    while (b != 0) {
+      int t = a % b;
+      a = b;
+      b = t;
+    }
+    return a;
+  };
+  int target = std::max(1, static_cast<int>(std::lround(static_cast<double>(m) * 0.6180339887498949)));
+  for (int d = 0; d < m; ++d) {
+    int c1 = target + d;
+    if (c1 > 0 && c1 < m && gcd_i(c1, m) == 1) return c1;
+    int c2 = target - d;
+    if (c2 > 0 && c2 < m && gcd_i(c2, m) == 1) return c2;
+  }
+  return 1;
+}
+
+struct LUTKVProfile {
+  uint64_t pages_total = 0;
+  uint64_t pages_skipped = 0;
+  uint64_t groups_total = 0;
+  uint64_t groups_skipped = 0;
+};
+
 }  // namespace kt_lut_kv
 
 class LUT_KV_TP {
@@ -281,7 +346,12 @@ class LUT_KV_TP {
         kt_lut_kv::alloc_aligned64((size_t)local_q_head_num * sizeof(lut_kv_prepared_q_t)));
     split_parts = static_cast<lut_kv_partial_t*>(kt_lut_kv::alloc_aligned64(
         (size_t)local_q_head_num * (size_t)kt_lut_kv::kMaxDecodeSplits * sizeof(lut_kv_partial_t)));
-    seed_row_max.assign((size_t)local_q_head_num, 0.0f);
+    shared_row_max = static_cast<kt_lut_kv::AlignedAtomicF32*>(
+        kt_lut_kv::alloc_aligned64((size_t)local_q_head_num * sizeof(kt_lut_kv::AlignedAtomicF32)));
+    for (int i = 0; i < local_q_head_num; ++i) {
+      new (&shared_row_max[i]) kt_lut_kv::AlignedAtomicF32();
+      kt_lut_kv::atomic_store_f32(shared_row_max[i].bits, -INFINITY);
+    }
     subpage_table_buf.assign((size_t)max_subpages, 0);
 
     calibs.resize(total_heads);
@@ -298,12 +368,32 @@ class LUT_KV_TP {
     kt_lut_kv::free_aligned64(v_pool);
     kt_lut_kv::free_aligned64(pq_decode);
     kt_lut_kv::free_aligned64(split_parts);
+    kt_lut_kv::free_aligned64(shared_row_max);
   }
 
   LUT_KV_TP(const LUT_KV_TP&) = delete;
   LUT_KV_TP& operator=(const LUT_KV_TP&) = delete;
 
   size_t allocated_bytes() const { return allocated_bytes_; }
+
+  void set_profile_enabled(bool enabled) { profile_enabled = enabled; }
+  bool get_profile_enabled() const { return profile_enabled; }
+
+  void reset_profile() {
+    prof_pages_total.store(0, std::memory_order_relaxed);
+    prof_pages_skipped.store(0, std::memory_order_relaxed);
+    prof_groups_total.store(0, std::memory_order_relaxed);
+    prof_groups_skipped.store(0, std::memory_order_relaxed);
+  }
+
+  kt_lut_kv::LUTKVProfile get_profile() const {
+    kt_lut_kv::LUTKVProfile out;
+    out.pages_total = prof_pages_total.load(std::memory_order_relaxed);
+    out.pages_skipped = prof_pages_skipped.load(std::memory_order_relaxed);
+    out.groups_total = prof_groups_total.load(std::memory_order_relaxed);
+    out.groups_skipped = prof_groups_skipped.load(std::memory_order_relaxed);
+    return out;
+  }
 
   bool owns_kv_head(int global_hk) const {
     return global_hk >= local_kv_head_start && global_hk < local_kv_head_start + local_kv_head_num;
@@ -631,8 +721,11 @@ class LUT_KV_TP {
         }
 
         if (n_subpages > 0) {
+          lut_kv_profile_t local_prof{};
+          lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
           lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, pq_base, q_group,
-                                       0, n_subpages, kv_len, tau_log2, parts, nullptr);
+                                       0, n_subpages, kv_len, tau_log2, parts, prof_ptr);
+          if (prof_ptr) record_profile(local_prof);
         }
 
         for (int g = 0; g < q_group; ++g) {
@@ -698,9 +791,12 @@ class LUT_KV_TP {
               lut_kv_partial_init(&local_parts[g]);
             }
             if (p_end > p_start) {
+              lut_kv_profile_t local_prof{};
+              lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
               lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0,
                                            &pq_decode[lhq0], q_group, p_start, p_end, kv_len, tau_log2, local_parts,
-                                           nullptr);
+                                           prof_ptr);
+              if (prof_ptr) record_profile(local_prof);
             }
             for (int g = 0; g < q_group; ++g) {
               split_parts[(size_t)(lhq0 + g) * (size_t)n_splits + (size_t)s] = local_parts[g];
@@ -709,9 +805,10 @@ class LUT_KV_TP {
     } else {
       const int n_groups = local_q_head_num / q_group;
       const int total_tasks = n_groups * n_splits;
-      // BLASST mode: Grouped Dual-Boundary (Subpage 0 + Last Subpage) Seeded Split-KV!
+      // BLASST mode: Grouped Dual-Boundary Seeded Split-KV with dynamic shared `row_max`
+      // propagation across coprime-strided split waves.
       // Step 1: Prepare Q + evaluate both logical subpage 0 (BOS sink) and subpage `n_subpages - 1`
-      // (most recent local window) per GQA group to seed `seed_row_max[lhq]` with a tight causal lower bound.
+      // (most recent local window) per GQA group to seed `shared_row_max[lhq]`.
       auto seed_task = [this, layer_idx, q_in, sp_table, n_subpages, kv_len, scale, tau_log2, n_splits, q_group,
                         dtype](int gid) {
         const int lhq0 = gid * q_group;
@@ -736,16 +833,27 @@ class LUT_KV_TP {
           lut_kv_partial_init(&local_parts[g]);
         }
 
+        lut_kv_profile_t local_prof{};
+        lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
         lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, &pq_decode[lhq0],
-                                     q_group, 0, 1, kv_len, tau_log2, local_parts, nullptr);
+                                     q_group, 0, 1, kv_len, tau_log2, local_parts, prof_ptr);
         if (n_subpages >= 2) {
+          lut_kv_profile_t local_prof2{};
           lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, &pq_decode[lhq0],
-                                       q_group, n_subpages - 1, n_subpages, kv_len, tau_log2, local_parts, nullptr);
+                                       q_group, n_subpages - 1, n_subpages, kv_len, tau_log2, local_parts,
+                                       profile_enabled ? &local_prof2 : nullptr);
+          if (prof_ptr) {
+            local_prof.pages_total += local_prof2.pages_total;
+            local_prof.pages_skipped += local_prof2.pages_skipped;
+            local_prof.groups_total += local_prof2.groups_total;
+            local_prof.groups_skipped += local_prof2.groups_skipped;
+          }
         }
+        if (prof_ptr) record_profile(local_prof);
         for (int g = 0; g < q_group; ++g) {
           const int lhq = lhq0 + g;
           split_parts[(size_t)lhq * (size_t)n_splits] = local_parts[g];
-          seed_row_max[(size_t)lhq] = local_parts[g].row_max;
+          kt_lut_kv::atomic_store_f32(shared_row_max[lhq].bits, local_parts[g].row_max);
         }
       };
 
@@ -755,11 +863,17 @@ class LUT_KV_TP {
         for (int gid = 0; gid < n_groups; ++gid) seed_task(gid);
       }
 
-      // Step 2: Partition remaining interior subpages `[1 .. n_subpages - 1)` evenly across all `n_splits` splits.
+      // Step 2: Partition remaining interior subpages `[1 .. n_subpages - 1)` across `n_splits` splits
+      // dispatched in golden-ratio coprime order so early waves probe across the full sequence and
+      // lock-free publish any interior peak via `shared_row_max` to all subsequent splits.
       const int rem_pages = (n_subpages >= 2) ? (n_subpages - 2) : 0;
+      const int split_stride = kt_lut_kv::blasst_coprime_stride(n_splits - 1);
       subpool->do_work_stealing_job(
-          total_tasks, [this, layer_idx, sp_table, rem_pages, kv_len, tau_log2, n_splits, q_group, n_groups](int task_id) {
-            const int s = task_id / n_groups;
+          total_tasks,
+          [this, layer_idx, sp_table, rem_pages, kv_len, tau_log2, n_splits, split_stride, q_group,
+           n_groups](int task_id) {
+            const int s_ord = task_id / n_groups;
+            const int s = (s_ord == 0) ? 0 : (1 + ((s_ord - 1) * split_stride) % (n_splits - 1));
             const int gid = task_id % n_groups;
             const int lhq0 = gid * q_group;
             const int lhk = lhq0 / gqa_ratio;
@@ -775,17 +889,22 @@ class LUT_KV_TP {
                 local_parts[g] = split_parts[(size_t)lhq * (size_t)n_splits];
               } else {
                 std::memset(local_parts[g].acc, 0, sizeof(local_parts[g].acc));
-                local_parts[g].row_max = seed_row_max[(size_t)lhq];
+                local_parts[g].row_max = kt_lut_kv::atomic_load_f32(shared_row_max[lhq].bits);
                 local_parts[g].denominator = 0.0f;
               }
             }
             if (p_end > p_start) {
+              lut_kv_profile_t local_prof{};
+              lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
               lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0,
                                            &pq_decode[lhq0], q_group, p_start, p_end, kv_len, tau_log2, local_parts,
-                                           nullptr);
+                                           prof_ptr);
+              if (prof_ptr) record_profile(local_prof);
             }
             for (int g = 0; g < q_group; ++g) {
-              split_parts[(size_t)(lhq0 + g) * (size_t)n_splits + (size_t)s] = local_parts[g];
+              const int lhq = lhq0 + g;
+              kt_lut_kv::atomic_max_f32(shared_row_max[lhq].bits, local_parts[g].row_max);
+              split_parts[(size_t)lhq * (size_t)n_splits + (size_t)s] = local_parts[g];
             }
           });
     }
@@ -896,8 +1015,11 @@ class LUT_KV_TP {
       }
 
       if (n_subpages > 0) {
+        lut_kv_profile_t local_prof{};
+        lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
         lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, pq_arr, n_bundle, 0,
-                                     n_subpages, kv_len, tau_log2, parts, nullptr);
+                                     n_subpages, kv_len, tau_log2, parts, prof_ptr);
+        if (prof_ptr) record_profile(local_prof);
       }
 
       for (int g = 0; g < q_group; ++g) {
@@ -928,6 +1050,13 @@ class LUT_KV_TP {
     }
   }
 
+  void record_profile(const lut_kv_profile_t& p) {
+    prof_pages_total.fetch_add(p.pages_total, std::memory_order_relaxed);
+    prof_pages_skipped.fetch_add(p.pages_skipped, std::memory_order_relaxed);
+    prof_groups_total.fetch_add(p.groups_total, std::memory_order_relaxed);
+    prof_groups_skipped.fetch_add(p.groups_skipped, std::memory_order_relaxed);
+  }
+
   LUTKVConfig config;
   int tp_idx = 0;
   int tp_count = 1;
@@ -946,8 +1075,14 @@ class LUT_KV_TP {
 
   lut_kv_prepared_q_t* pq_decode = nullptr;
   lut_kv_partial_t* split_parts = nullptr;
-  std::vector<float> seed_row_max;
+  kt_lut_kv::AlignedAtomicF32* shared_row_max = nullptr;
   std::vector<int32_t> subpage_table_buf;
+
+  bool profile_enabled = false;
+  std::atomic<uint64_t> prof_pages_total{0};
+  std::atomic<uint64_t> prof_pages_skipped{0};
+  std::atomic<uint64_t> prof_groups_total{0};
+  std::atomic<uint64_t> prof_groups_skipped{0};
 
   std::vector<int> layer_kv_len;
   std::vector<lut_kv_calib_t> calibs;

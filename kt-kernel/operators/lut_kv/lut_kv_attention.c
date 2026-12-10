@@ -1093,7 +1093,8 @@ float lut_kv_blasst_log2_thresh(float threshold_scale_factor, int l_kv) {
     if (threshold_scale_factor == 0.0f) {
         return -INFINITY;
     }
-    double lambda = (double)threshold_scale_factor / (double)l_kv;
+    int eff_l = (l_kv < LUT_KV_BLASST_MAX_EFF_LEN) ? l_kv : LUT_KV_BLASST_MAX_EFF_LEN;
+    double lambda = (double)threshold_scale_factor / (double)eff_l;
     if (lambda >= 1.0) {
         return 0.0f;
     }

@@ -60,7 +60,8 @@ enum {
 #define LUT_KV_NF2_RMS_EPS          1.0e-12f
 
 #define LUT_KV_BLASST_DISABLED      0.0f  /* Exact mode (lambda = 0, tau = -inf) */
-#define LUT_KV_BLASST_DEFAULT_SCALE 1.0f  /* lambda = 1.0 / L_kv (e.g. log2 = -12 @ 4K) */
+#define LUT_KV_BLASST_DEFAULT_SCALE 1.0f  /* lambda = a / min(L_kv, 4096) (log2 floor = -12 @ a=1) */
+#define LUT_KV_BLASST_MAX_EFF_LEN   4096  /* Precision-floor effective length cap for quantized LUTAttn */
 
 /* Offline per-KV-head calibration state for `lutattn` (`NF2-RMS`) Post-RoPE K. */
 typedef struct {
@@ -209,8 +210,10 @@ int lut_kv_cache_build(lut_kv_cache_t * LUT_KV_RESTRICT cache,
 size_t lut_kv_cache_bytes(const lut_kv_cache_t * LUT_KV_RESTRICT cache);
 double lut_kv_cache_bpw(const lut_kv_cache_t * LUT_KV_RESTRICT cache);
 
-/* Compute the base-2 BLASST (arXiv:2512.12087, Eq. 3) block-pruning threshold:
- *   lambda   = min(threshold_scale_factor / l_kv, 1.0)
+/* Compute the base-2 BLASST (arXiv:2512.12087, Eq. 3) block-pruning threshold with a
+ * quantization precision-floor cap at `LUT_KV_BLASST_MAX_EFF_LEN` (4096):
+ *   eff_l    = min(l_kv, LUT_KV_BLASST_MAX_EFF_LEN)
+ *   lambda   = min(threshold_scale_factor / eff_l, 1.0)
  *   tau_log2 = log2(lambda) <= 0.0
  *
  * Returns `-INFINITY` when `threshold_scale_factor == 0.0f` (Exact mode / BLASST disabled).

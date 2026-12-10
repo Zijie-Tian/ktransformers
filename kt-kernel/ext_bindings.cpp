@@ -1369,6 +1369,18 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def("has_neon_dotprod", &TP_LUT_KV::has_neon_dotprod)
       .def("tp_count", &TP_LUT_KV::get_tp_count)
       .def("allocated_bytes", &TP_LUT_KV::allocated_bytes)
+      .def("set_profile_enabled", &TP_LUT_KV::set_profile_enabled, py::arg("enabled"))
+      .def("reset_profile", &TP_LUT_KV::reset_profile)
+      .def("get_profile",
+           [](const TP_LUT_KV& op) {
+             auto p = op.get_profile();
+             py::dict d;
+             d["pages_total"] = p.pages_total;
+             d["pages_skipped"] = p.pages_skipped;
+             d["groups_total"] = p.groups_total;
+             d["groups_skipped"] = p.groups_skipped;
+             return d;
+           })
       .def("active_kv_bytes", &TP_LUT_KV::active_kv_bytes, py::arg("kv_len"))
       .def("kv_bpw", &TP_LUT_KV::kv_bpw, py::arg("kv_len"))
       .def("set_calib", &TP_LUT_KV::set_calib_binding, py::arg("layer_idx"), py::arg("kv_head_idx"),

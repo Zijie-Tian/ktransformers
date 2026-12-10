@@ -249,7 +249,8 @@ def reference_lutattn_nf2_step2(
     if blasst_a <= 0.0:
         tau_idx28 = -(1 << 30)
     else:
-        lam = min(float(blasst_a) / float(kv_len), 1.0)
+        eff_l = min(kv_len, 4096)
+        lam = min(float(blasst_a) / float(eff_l), 1.0)
         tau_log2 = 0.0 if lam >= 1.0 else math.log2(lam)
         tau_idx28 = int(math.ceil(tau_log2 * 28.0))
 
@@ -1044,6 +1045,67 @@ def test_external_lutattn_nf2_compatibility():
         assert crop_diff < 1e-5, f"Post-crop(73) + chunked prefill drifted from fresh bulk: {crop_diff}"
 
 
+@_cpu_mark
+def test_blasst_longctx_skip_rate_and_shared_max():
+    """Verify BLASST precision-floor threshold, shared row_max across Split-KV, and profile telemetry at 16K."""
+    q_head_num, kv_head_num = 32, 8
+    kv_len = 16384
+    max_pages = kv_len // 128 + 2
+    scale = 1.0 / math.sqrt(128.0)
+
+    threads = min(8, max(2, _avail_cpu_count()))
+    cpuinfer = kt_kernel_ext.CPUInfer(make_worker_pool_config(1, threads))
+    op = lut_kv.TP_LUT_KV(lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, max_pages, 0.0, 1, cpuinfer.backend_))
+
+    q, k, v = make_realistic_qkv(
+        q_len=1, kv_len=kv_len, q_head_num=q_head_num, kv_head_num=kv_head_num, seed=1616, head_seed=1616
+    )
+    # Inject a strong interior needle at L // 3 (invisible to page 0 and page L-1) so Split-KV must
+    # propagate `shared_row_max` across coprime-strided waves to prune surrounding background pages.
+    needle_pos = kv_len // 3
+    for hk in range(kv_head_num):
+        q_mean = q[0, hk * 4 : (hk + 1) * 4].mean(dim=0)
+        q_unit = q_mean / (q_mean.norm() + 1e-6)
+        k[needle_pos, hk] = k[needle_pos, hk] + 18.0 * q_unit
+
+    page_table = torch.arange(max_pages, dtype=torch.int32).contiguous()
+    op.calibrate_layer(0, k.data_ptr(), 2048, lut_kv.LUTKVDtype.FP32)
+    op.append_kv(0, k.data_ptr(), v.data_ptr(), kv_len, page_table.data_ptr(), 0, lut_kv.LUTKVDtype.FP32)
+
+    out_ex = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+    out_bl = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+    lse_ex = torch.empty((1, q_head_num), dtype=torch.float32)
+    lse_bl = torch.empty((1, q_head_num), dtype=torch.float32)
+
+    op.set_profile_enabled(True)
+    op.reset_profile()
+    op.forward(0, q.data_ptr(), out_ex.data_ptr(), lse_ex.data_ptr(), 1, page_table.data_ptr(), kv_len, scale, 0.0, lut_kv.LUTKVDtype.FP32)
+    prof_ex = op.get_profile()
+    assert prof_ex["pages_total"] == q_head_num * (kv_len // 64)
+    assert prof_ex["pages_skipped"] == 0 and prof_ex["groups_skipped"] == 0
+
+    op.reset_profile()
+    op.forward(0, q.data_ptr(), out_bl.data_ptr(), lse_bl.data_ptr(), 1, page_table.data_ptr(), kv_len, scale, 1.0, lut_kv.LUTKVDtype.FP32)
+    prof_bl = op.get_profile()
+    pg_skip = prof_bl["pages_skipped"] / max(1, prof_bl["pages_total"])
+    grp_skip = prof_bl["groups_skipped"] / max(1, prof_bl["groups_total"])
+
+    # Disable profiling and ensure counters stay frozen on subsequent calls.
+    op.set_profile_enabled(False)
+    op.forward(0, q.data_ptr(), out_bl.data_ptr(), 0, 1, page_table.data_ptr(), kv_len, scale, 1.0, lut_kv.LUTKVDtype.FP32)
+    assert op.get_profile() == prof_bl
+
+    cos_bl_ex, rel_bl_ex = cosine_and_rel_l2(out_bl, out_ex)
+    lse_diff = float(torch.max(torch.abs(lse_bl - lse_ex)))
+    print(
+        f"[blasst 16K interior-needle] page_skip={pg_skip*100:.1f}%, grp_skip={grp_skip*100:.1f}%, "
+        f"cos_vs_exact={cos_bl_ex:.6f}, rel_l2={rel_bl_ex:.4f}, lse_diff={lse_diff:.3e}"
+    )
+    assert grp_skip >= 0.40, f"Expected >= 40% BLASST group skip at 16K with interior peak, got {grp_skip*100:.1f}%"
+    assert cos_bl_ex > 0.995, f"BLASST drifted too far from Exact at 16K: cos={cos_bl_ex}"
+    assert lse_diff < 0.35, f"BLASST LSE drifted from Exact at 16K: {lse_diff}"
+
+
 if __name__ == "__main__":
     print("=" * 72)
     print("KT-Kernel LUT-KV Attention Accuracy & Integration Test Suite")
@@ -1059,6 +1121,7 @@ if __name__ == "__main__":
         test_async_cpuinfer_submit_and_sync,
         test_edge_lengths_and_memory_bpw,
         test_external_lutattn_nf2_compatibility,
+        test_blasst_longctx_skip_rate_and_shared_max,
     ]
     for fn in tests:
         print(f"\n>>> Running {fn.__name__} ...")

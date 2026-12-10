@@ -65,6 +65,30 @@ class TP_LUT_KV {
     return total;
   }
 
+  void set_profile_enabled(bool enabled) {
+    for (int i = 0; i < tp_count; ++i) {
+      tps[(size_t)i]->set_profile_enabled(enabled);
+    }
+  }
+
+  void reset_profile() {
+    for (int i = 0; i < tp_count; ++i) {
+      tps[(size_t)i]->reset_profile();
+    }
+  }
+
+  kt_lut_kv::LUTKVProfile get_profile() const {
+    kt_lut_kv::LUTKVProfile total;
+    for (int i = 0; i < tp_count; ++i) {
+      auto p = tps[(size_t)i]->get_profile();
+      total.pages_total += p.pages_total;
+      total.pages_skipped += p.pages_skipped;
+      total.groups_total += p.groups_total;
+      total.groups_skipped += p.groups_skipped;
+    }
+    return total;
+  }
+
   size_t active_kv_bytes(int kv_len) const {
     if (kv_len <= 0) return 0;
     // All cached tokens are quantized: INT2-K (40 B/tok) + MXFP4-V (68 B/tok) = 108 B/tok per KV head (3.375 bpw).
