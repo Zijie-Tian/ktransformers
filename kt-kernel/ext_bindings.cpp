@@ -85,6 +85,7 @@ static const bool _is_plain_ = false;
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 
 #include "fp8_layerwise_transport.hpp"
@@ -94,6 +95,7 @@ static const bool _is_plain_ = false;
 #include "operators/llamafile/mlp.h"
 #include "operators/llamafile/moe.hpp"
 #include "operators/lut_kv/lut_kv_manager.hpp"
+#include "operators/tmac/tmac_gemm.hpp"
 #include "pybind11/pybind11.h"
 
 namespace py = pybind11;
@@ -662,6 +664,102 @@ class LUTKVBindings {
   };
 };
 
+static void ensure_ggml_f16_table_initialized() {
+  static std::once_flag once;
+  std::call_once(once, []() {
+    for (int i = 0; i < (1 << 16); ++i) {
+      ggml_table_f32_f16[i] = GGML_COMPUTE_FP16_TO_FP32(i);
+    }
+  });
+}
+
+class LinearBindings {
+ public:
+  class WarmUpBindings {
+   public:
+    struct Args {
+      CPUInfer* cpuinfer;
+      Linear* linear;
+    };
+    static void inner(void* args) {
+      Args* args_ = static_cast<Args*>(args);
+      args_->cpuinfer->enqueue(&Linear::warm_up, args_->linear, args_->cpuinfer->backend_);
+      delete args_;
+    }
+    static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<Linear> linear) {
+      Args* args = new Args{nullptr, linear.get()};
+      return std::make_pair(reinterpret_cast<intptr_t>(&inner), reinterpret_cast<intptr_t>(args));
+    }
+  };
+
+  class ForwardBindings {
+   public:
+    struct Args {
+      CPUInfer* cpuinfer;
+      Linear* linear;
+      int qlen;
+      intptr_t input_ptr;
+      intptr_t output_ptr;
+    };
+    static void inner(void* args) {
+      Args* args_ = static_cast<Args*>(args);
+      args_->cpuinfer->enqueue(&Linear::forward, args_->linear, args_->qlen,
+                               reinterpret_cast<const void*>(args_->input_ptr),
+                               reinterpret_cast<void*>(args_->output_ptr), args_->cpuinfer->backend_);
+      delete args_;
+    }
+    static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<Linear> linear, int qlen,
+                                                            intptr_t input_ptr, intptr_t output_ptr) {
+      Args* args = new Args{nullptr, linear.get(), qlen, input_ptr, output_ptr};
+      return std::make_pair(reinterpret_cast<intptr_t>(&inner), reinterpret_cast<intptr_t>(args));
+    }
+  };
+};
+
+class TMACBindings {
+ public:
+  class WarmUpBindings {
+   public:
+    struct Args {
+      CPUInfer* cpuinfer;
+      TMACLinear* op;
+    };
+    static void inner(void* args) {
+      Args* args_ = static_cast<Args*>(args);
+      args_->cpuinfer->enqueue(&TMACLinear::warm_up, args_->op);
+      delete args_;
+    }
+    static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TMACLinear> op) {
+      Args* args = new Args{nullptr, op.get()};
+      return std::make_pair(reinterpret_cast<intptr_t>(&inner), reinterpret_cast<intptr_t>(args));
+    }
+  };
+
+  class ForwardBindings {
+   public:
+    struct Args {
+      CPUInfer* cpuinfer;
+      TMACLinear* op;
+      int qlen;
+      intptr_t input_ptr;
+      intptr_t output_ptr;
+      TMACDtype io_dtype;
+    };
+    static void inner(void* args) {
+      Args* args_ = static_cast<Args*>(args);
+      args_->cpuinfer->enqueue(&TMACLinear::forward_binding, args_->op, args_->qlen, args_->input_ptr,
+                               args_->output_ptr, args_->io_dtype);
+      delete args_;
+    }
+    static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TMACLinear> op, int qlen,
+                                                            intptr_t input_ptr, intptr_t output_ptr,
+                                                            TMACDtype io_dtype = TMACDtype::FP16) {
+      Args* args = new Args{nullptr, op.get(), qlen, input_ptr, output_ptr, io_dtype};
+      return std::make_pair(reinterpret_cast<intptr_t>(&inner), reinterpret_cast<intptr_t>(args));
+    }
+  };
+};
+
 PYBIND11_MODULE(kt_kernel_ext, m) {
   m.def("_bf16_sumsq_ptr", &bf16_sumsq_ptr, py::arg("data_ptr"), py::arg("numel"),
         py::call_guard<py::gil_scoped_release>());
@@ -785,16 +883,82 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       ;
 
   auto linear_module = m.def_submodule("linear");
+  linear_module.attr("GGML_TYPE_F32") = static_cast<int>(GGML_TYPE_F32);
+  linear_module.attr("GGML_TYPE_F16") = static_cast<int>(GGML_TYPE_F16);
+  linear_module.attr("GGML_TYPE_Q4_0") = static_cast<int>(GGML_TYPE_Q4_0);
+  linear_module.attr("GGML_TYPE_Q8_0") = static_cast<int>(GGML_TYPE_Q8_0);
+  linear_module.attr("GGML_TYPE_BF16") = static_cast<int>(GGML_TYPE_BF16);
   py::class_<LinearConfig>(linear_module, "LinearConfig")
       .def(py::init([](int hidden_size, int intermediate_size, int stride, int group_max_len, intptr_t proj,
                        int proj_type, int hidden_type) {
         return LinearConfig(hidden_size, intermediate_size, stride, group_max_len, (void*)proj, (ggml_type)proj_type,
                             (ggml_type)hidden_type);
       }));
-  // py::class_<Linear>(linear_module, "Linear")
-  //     .def(py::init<LinearConfig>())
-  //     .def("warm_up", &LinearBindings::WarmUpBindings::cpuinfer_interface)
-  //     .def("forward", &LinearBindings::ForwardBindings::cpuinfer_interface);
+  py::class_<Linear, std::shared_ptr<Linear>>(linear_module, "Linear")
+      .def(py::init([](LinearConfig cfg) {
+        ensure_ggml_f16_table_initialized();
+        return std::make_shared<Linear>(cfg);
+      }))
+      .def("warm_up", &Linear::warm_up, py::arg("backend"), py::call_guard<py::gil_scoped_release>())
+      .def(
+          "forward",
+          [](Linear& self, int qlen, intptr_t input_ptr, intptr_t output_ptr, WorkerPool* backend) {
+            self.forward(qlen, reinterpret_cast<const void*>(input_ptr), reinterpret_cast<void*>(output_ptr), backend);
+          },
+          py::arg("qlen"), py::arg("input_ptr"), py::arg("output_ptr"), py::arg("backend"),
+          py::call_guard<py::gil_scoped_release>())
+      .def("warm_up_task", &LinearBindings::WarmUpBindings::cpuinfer_interface)
+      .def("forward_task", &LinearBindings::ForwardBindings::cpuinfer_interface, py::arg("qlen"),
+           py::arg("input_ptr"), py::arg("output_ptr"));
+
+  auto tmac_module = m.def_submodule("tmac");
+  py::enum_<TMACDtype>(tmac_module, "TMACDtype")
+      .value("FP32", TMACDtype::FP32)
+      .value("FP16", TMACDtype::FP16)
+      .value("BF16", TMACDtype::BF16)
+      .export_values();
+
+  py::class_<TMACLinearConfig>(tmac_module, "TMACLinearConfig")
+      .def(py::init<>())
+      .def(py::init<int, int, int, int, bool, bool, int, WorkerPool*>(), py::arg("input_size"), py::arg("output_size"),
+           py::arg("bits") = 2, py::arg("group_size") = 64, py::arg("zero_point") = true, py::arg("gptq_v2") = true,
+           py::arg("max_qlen") = 4096, py::arg("pool") = nullptr)
+      .def_readwrite("input_size", &TMACLinearConfig::input_size)
+      .def_readwrite("output_size", &TMACLinearConfig::output_size)
+      .def_readwrite("bits", &TMACLinearConfig::bits)
+      .def_readwrite("group_size", &TMACLinearConfig::group_size)
+      .def_readwrite("zero_point", &TMACLinearConfig::zero_point)
+      .def_readwrite("gptq_v2", &TMACLinearConfig::gptq_v2)
+      .def_readwrite("max_qlen", &TMACLinearConfig::max_qlen)
+      .def_readwrite("pool", &TMACLinearConfig::pool);
+
+  py::class_<TMACLinear, std::shared_ptr<TMACLinear>>(tmac_module, "TMACLinear")
+      .def(py::init<TMACLinearConfig>())
+      .def("load_gptq_weights", &TMACLinear::load_gptq_weights, py::arg("qweight_ptr"), py::arg("scales_ptr"),
+           py::arg("qzeros_ptr") = 0, py::arg("scales_dtype") = TMACDtype::FP16,
+           py::call_guard<py::gil_scoped_release>())
+      .def("warm_up", &TMACLinear::warm_up, py::call_guard<py::gil_scoped_release>())
+      .def("forward", &TMACLinear::forward_binding, py::arg("qlen"), py::arg("input_ptr"), py::arg("output_ptr"),
+           py::arg("io_dtype") = TMACDtype::FP16, py::call_guard<py::gil_scoped_release>())
+      .def("warm_up_task", &TMACBindings::WarmUpBindings::cpuinfer_interface)
+      .def("forward_task", &TMACBindings::ForwardBindings::cpuinfer_interface, py::arg("qlen"), py::arg("input_ptr"),
+           py::arg("output_ptr"), py::arg("io_dtype") = TMACDtype::FP16)
+      .def("packed_weight_bytes", &TMACLinear::packed_weight_bytes)
+      .def("effective_bpw", &TMACLinear::effective_bpw)
+      .def("tiling_info", [](const TMACLinear& self) {
+        const auto& ti = self.tiling();
+        py::dict d;
+        d["bm"] = ti.bm;
+        d["n_tile_num"] = ti.n_tile_num;
+        d["kfactor"] = ti.kfactor;
+        d["actk"] = ti.actk;
+        d["act_group_size"] = ti.act_group_size;
+        d["q_group_size"] = ti.q_group_size;
+        d["bits"] = ti.bits;
+        d["has_zero_point"] = ti.has_zero_point;
+        d["one_scale"] = ti.one_scale;
+        return d;
+      });
 
   auto mlp_module = m.def_submodule("mlp");
   py::class_<MLPConfig>(mlp_module, "MLPConfig")

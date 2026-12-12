@@ -1,0 +1,114 @@
+/**
+ * @Description  : T-MAC Lookup-Table (LUT) Mixed-Precision Linear Operator for KT-Kernel
+ *                 Supports W{1,2,3,4}A{16,32} GPTQ (symmetric & asymmetric) and BitNet weights
+ *                 with AVX2 (x86_64) and ARM NEON (AArch64) backends.
+ **/
+#ifndef CPUINFER_OPERATOR_TMAC_GEMM_HPP
+#define CPUINFER_OPERATOR_TMAC_GEMM_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "../../cpu_backend/worker_pool.h"
+
+enum class TMACDtype : int {
+  FP32 = 0,
+  FP16 = 1,
+  BF16 = 2,
+};
+
+struct TMACLinearConfig {
+  int input_size = 0;       // K
+  int output_size = 0;      // M
+  int bits = 2;             // 1, 2, 3, 4
+  int group_size = 64;      // 32, 64, 128, 256, or -1 (per-tensor single scale)
+  bool zero_point = true;   // true if asymmetric GPTQ (has qzeros)
+  bool gptq_v2 = true;      // true for GPTQModel v2 (no +1 offset on qzeros), false for legacy AutoGPTQ
+  int max_qlen = 4096;      // pre-allocated activation LUT workspace capacity
+  WorkerPool* pool = nullptr;
+
+  TMACLinearConfig() = default;
+  TMACLinearConfig(int input_size_, int output_size_, int bits_, int group_size_, bool zero_point_,
+                   bool gptq_v2_ = true, int max_qlen_ = 4096, WorkerPool* pool_ = nullptr)
+      : input_size(input_size_),
+        output_size(output_size_),
+        bits(bits_),
+        group_size(group_size_),
+        zero_point(zero_point_),
+        gptq_v2(gptq_v2_),
+        max_qlen(max_qlen_),
+        pool(pool_) {}
+};
+
+struct TMACTilingInfo {
+  int g = 4;
+  int ngroups_per_elem = 2;
+  int q_group_size = 64;
+  int act_group_size = 64;
+  int actk = 16;      // act_group_size / 4
+  int kfactor = 16;   // 8 or 16
+  int bits = 2;
+  int bm = 256;       // bit-rows per tile (m_tile = bm / bits output channels)
+  int n_tile_num = 1; // (M * bits) / bm
+  bool has_zero_point = true;
+  bool one_scale = false;
+};
+
+class TMACLinear {
+ public:
+  explicit TMACLinear(TMACLinearConfig config);
+  ~TMACLinear();
+
+  TMACLinear(const TMACLinear&) = delete;
+  TMACLinear& operator=(const TMACLinear&) = delete;
+
+  // Pack from HuggingFace GPTQ tensors:
+  //   qweight : [K / (32 / bits), M] int32
+  //   scales  : [K / group_size, M] (dtype specified by scales_dtype: FP16/BF16/FP32)
+  //   qzeros  : [K / group_size, M / (32 / bits)] int32 (ignored if config.zero_point == false)
+  void load_gptq_weights(intptr_t qweight_ptr, intptr_t scales_ptr, intptr_t qzeros_ptr,
+                         TMACDtype scales_dtype = TMACDtype::FP16);
+
+  // Direct synchronous forward (for pure-CPU Python calls with GIL released)
+  void forward(int qlen, const void* input, void* output, TMACDtype io_dtype = TMACDtype::FP16,
+               WorkerPool* override_pool = nullptr);
+
+  void forward_binding(int qlen, intptr_t input_ptr, intptr_t output_ptr, TMACDtype io_dtype = TMACDtype::FP16);
+
+  void warm_up();
+
+  size_t packed_weight_bytes() const { return qweights_bytes_ + scales_bytes_; }
+  double effective_bpw() const {
+    const double elems = static_cast<double>(config_.input_size) * static_cast<double>(config_.output_size);
+    return elems > 0.0 ? (static_cast<double>(packed_weight_bytes()) * 8.0) / elems : 0.0;
+  }
+  const TMACTilingInfo& tiling() const { return tiling_; }
+
+ private:
+  void ensure_workspace(int qlen);
+  void select_tiling(int num_threads);
+
+  TMACLinearConfig config_;
+  TMACTilingInfo tiling_;
+  bool weights_loaded_ = false;
+
+  // 64-byte aligned packed weights & FP16 interleaved scales/zeros (true 2.500 bpw in RAM for W2G64)
+  uint8_t* qweights_ = nullptr;
+  uint16_t* scales_ = nullptr;
+  float one_scale_val_ = 1.0f;
+  size_t qweights_bytes_ = 0;
+  size_t scales_bytes_ = 0;
+  size_t scales_count_ = 0;
+
+  // Pre-allocated 64-byte aligned workspace for activation LUTs
+  int workspace_max_qlen_ = 0;
+  int8_t* qlut_ = nullptr;        // [max_qlen, K * 4]
+  float* lut_scales_ = nullptr;   // [max_qlen, K / act_group_size]
+  float* lut_biases_ = nullptr;   // [max_qlen, K / act_group_size]
+};
+
+#endif  // CPUINFER_OPERATOR_TMAC_GEMM_HPP

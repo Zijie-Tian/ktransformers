@@ -715,6 +715,7 @@ aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/llamafile SOURCE_DIR3
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/llamafile SOURCE_DIR4)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/kvcache SOURCE_DIR5)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/lut_kv SOURCE_LUT_KV)
+aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/tmac SOURCE_TMAC)
 # message(STATUS "SOURCE_DIR3: ${SOURCE_DIR3}")
 
 # arm64
@@ -744,7 +745,7 @@ message(STATUS "SOURCE_DIR7: ${SOURCE_DIR7}")
 
 
 
-set(ALL_SOURCES ${SOURCE_DIR1} ${SOURCE_DIR2} ${SOURCE_DIR3} ${SOURCE_DIR4} ${SOURCE_DIR5} ${SOURCE_LUT_KV} ${SOURCE_DIR6} ${SOURCE_DIR7})
+set(ALL_SOURCES ${SOURCE_DIR1} ${SOURCE_DIR2} ${SOURCE_DIR3} ${SOURCE_DIR4} ${SOURCE_DIR5} ${SOURCE_LUT_KV} ${SOURCE_TMAC} ${SOURCE_DIR6} ${SOURCE_DIR7})
 
 # Gradient clipping must propagate NaN/Inf even though the other KT kernels use fast-math.
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/bf16_sumsq.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")

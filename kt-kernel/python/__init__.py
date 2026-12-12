@@ -66,6 +66,14 @@ from .lut_kv import (
     enable_kt_lut_kv_attention,
     register_kt_lut_kv_attention,
 )
+from .tmac_linear import (
+    KTFP16Linear,
+    KTMACLinear,
+    KTQ40Linear,
+    create_cpuinfer,
+    dequantize_gptq_tensors,
+    load_gptq_llama_model,
+)
 
 def __getattr__(name):
     if name == "AMXSFTMoEWrapper":
@@ -114,6 +122,12 @@ __all__ = [
     "KTLutKVPageManager",
     "enable_kt_lut_kv_attention",
     "register_kt_lut_kv_attention",
+    "KTFP16Linear",
+    "KTMACLinear",
+    "KTQ40Linear",
+    "create_cpuinfer",
+    "dequantize_gptq_tensors",
+    "load_gptq_llama_model",
     "generate_gpu_experts_masks",
     "kt_kernel_ext",
     "__cpu_variant__",
