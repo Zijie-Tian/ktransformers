@@ -68,6 +68,8 @@ from .lut_kv import (
 )
 from .tmac_linear import (
     KTFP16Linear,
+    KTMACFusedLinear,
+    KTMACFusedPart,
     KTMACLinear,
     KTQ40Linear,
     create_cpuinfer,
@@ -123,6 +125,8 @@ __all__ = [
     "enable_kt_lut_kv_attention",
     "register_kt_lut_kv_attention",
     "KTFP16Linear",
+    "KTMACFusedLinear",
+    "KTMACFusedPart",
     "KTMACLinear",
     "KTQ40Linear",
     "create_cpuinfer",

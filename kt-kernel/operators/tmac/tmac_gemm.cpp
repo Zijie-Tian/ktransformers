@@ -658,6 +658,60 @@ inline void gather_cbits_and_store_avx2(int m_tile, int bits, const float* cbits
   }
 }
 
+// Fast-math-safe AVX2 exp(x) + SiLU(gate) * up (~2e-6 max relative error, clamped so -ffast-math never produces NaN)
+inline __m256 silu_mul_ps_avx2(__m256 gate, __m256 up) {
+  const __m256 zero = _mm256_setzero_ps();
+  const __m256 one = _mm256_set1_ps(1.0f);
+  __m256 x = _mm256_sub_ps(zero, gate);
+  x = _mm256_max_ps(_mm256_set1_ps(-87.3f), _mm256_min_ps(_mm256_set1_ps(87.3f), x));
+
+  const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
+  const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
+  const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187e-6f);
+
+  const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 r = _mm256_fnmadd_ps(n, ln2_hi, x);
+  r = _mm256_fnmadd_ps(n, ln2_lo, r);
+
+  __m256 p = _mm256_set1_ps(1.0f / 120.0f);
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+  p = _mm256_fmadd_ps(p, r, one);
+  p = _mm256_fmadd_ps(p, r, one);
+
+  const __m256i pow2n = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+  const __m256 exp_neg_g = _mm256_mul_ps(p, _mm256_castsi256_ps(pow2n));
+  const __m256 silu_g = _mm256_div_ps(gate, _mm256_add_ps(one, exp_neg_g));
+  return _mm256_mul_ps(silu_g, up);
+}
+
+inline __m256 gather_one_g8_avx2(int bits, const float* cbits, int g8) {
+  const __m256 vhalf = _mm256_set1_ps(0.5f);
+  if (bits == 2) {
+    return _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 16 + 0), vhalf, _mm256_load_ps(cbits + g8 * 16 + 8));
+  } else if (bits == 4) {
+    __m256 acc = _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 32 + 0), vhalf, _mm256_load_ps(cbits + g8 * 32 + 8));
+    acc = _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 32 + 16), _mm256_set1_ps(2.0f), acc);
+    return _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 32 + 24), _mm256_set1_ps(4.0f), acc);
+  } else if (bits == 3) {
+    __m256 acc = _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 24 + 0), vhalf, _mm256_load_ps(cbits + g8 * 24 + 8));
+    return _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 24 + 16), _mm256_set1_ps(2.0f), acc);
+  } else {
+    return _mm256_mul_ps(_mm256_load_ps(cbits + g8 * 8), vhalf);
+  }
+}
+
+inline void gather_cbits_swiglu_and_store_avx2(int m_tile, int bits, const float* cbits_gate, const float* cbits_up,
+                                               uint8_t* out_tile_bytes, TMACDtype io_dtype) {
+  const size_t step8 = 8 * dtype_elem_bytes(io_dtype);
+  for (int g8 = 0; g8 < m_tile / 8; ++g8) {
+    const __m256 vg = gather_one_g8_avx2(bits, cbits_gate, g8);
+    const __m256 vu = gather_one_g8_avx2(bits, cbits_up, g8);
+    store8_from_fp32_avx2(out_tile_bytes + static_cast<size_t>(g8) * step8, silu_mul_ps_avx2(vg, vu), io_dtype);
+  }
+}
+
 #endif  // defined(__AVX2__)
 
 // Portable / ARM NEON fallback LUT constructor & GEMV tile kernel (used on AArch64 / non-AVX2 hosts)
@@ -878,8 +932,8 @@ inline void dispatch_kfactor_actk_avx2(const TMACTilingInfo& ti, float* cbits_ba
 template <int NTok>
 inline void run_tile_ntok_avx2(const TMACTilingInfo& ti, const uint8_t* a_tile, const uint16_t* scales_tile,
                                float one_scale_val, const int8_t* qlut_base, const float* lut_scales_base,
-                               const float* lut_biases_base, int K, int M, int tok_start, uint8_t* output_base_bytes,
-                               TMACDtype io_dtype, int tile_m) {
+                               const float* lut_biases_base, int K, int out_row_stride, int out_col_offset,
+                               int tok_start, uint8_t* out_split_base, TMACDtype io_dtype) {
   constexpr int kMaxBm = 512;
   alignas(64) float cbits[NTok][kMaxBm];
   const int bm = ti.bm;
@@ -951,10 +1005,113 @@ inline void run_tile_ntok_avx2(const TMACTilingInfo& ti, const uint8_t* a_tile, 
 
   const size_t elem_sz = dtype_elem_bytes(io_dtype);
   for (int t = 0; t < NTok; ++t) {
-    uint8_t* dst = output_base_bytes +
-                   (static_cast<size_t>(tok_start + t) * static_cast<size_t>(M) + static_cast<size_t>(tile_m * m_tile)) *
+    uint8_t* dst = out_split_base +
+                   (static_cast<size_t>(tok_start + t) * static_cast<size_t>(out_row_stride) +
+                    static_cast<size_t>(out_col_offset)) *
                        elem_sz;
     gather_cbits_and_store_avx2(m_tile, bits, cbits[t], dst, io_dtype);
+  }
+}
+
+template <int NTok>
+inline void run_paired_swiglu_tile_ntok_avx2(const TMACTilingInfo& ti, const uint8_t* a_gate,
+                                             const uint16_t* sc_gate, const uint8_t* a_up, const uint16_t* sc_up,
+                                             float one_scale_val, const int8_t* qlut_base, const float* lut_scales_base,
+                                             const float* lut_biases_base, int K, int m_half, int out_col_offset,
+                                             int tok_start, uint8_t* out_base, TMACDtype io_dtype) {
+  constexpr int kMaxBm = 512;
+  alignas(64) float cbits_gate[NTok][kMaxBm];
+  alignas(64) float cbits_up[NTok][kMaxBm];
+  const int bm = ti.bm;
+  const int bits = ti.bits;
+  const int m_tile = bm / bits;
+  const int kfactor = ti.kfactor;
+  const int k_outer_max = K / (kfactor * 4);
+  const int scale_gs = ti.q_group_size / (kfactor * 4);
+  const int lut_groups = K / ti.act_group_size;
+
+  for (int t = 0; t < NTok; ++t) {
+    std::memset(cbits_gate[t], 0, static_cast<size_t>(bm) * sizeof(float));
+    std::memset(cbits_up[t], 0, static_cast<size_t>(bm) * sizeof(float));
+  }
+
+  for (int k_outer = 0; k_outer < k_outer_max; ++k_outer) {
+    const size_t a_off = static_cast<size_t>(k_outer) * (bm * kfactor / 2);
+    const size_t sc_off = ti.one_scale ? 0
+                                       : (ti.has_zero_point ? static_cast<size_t>(k_outer / scale_gs) * m_tile * 2
+                                                            : static_cast<size_t>(k_outer / scale_gs) * m_tile);
+    const uint8_t* ag = a_gate + a_off;
+    const uint8_t* au = a_up + a_off;
+    const uint16_t* sg = sc_gate + sc_off;
+    const uint16_t* su = sc_up + sc_off;
+
+    const int8_t* luts[NTok];
+    const float* ls[NTok];
+    const float* lb[NTok];
+    const size_t lut_off = static_cast<size_t>(k_outer) * kfactor * 16;
+    const size_t lsb_off = static_cast<size_t>(k_outer * kfactor * 4 / ti.act_group_size);
+#pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+      const size_t tok = static_cast<size_t>(tok_start + t);
+      luts[t] = qlut_base + tok * (static_cast<size_t>(K) * 4) + lut_off;
+      ls[t] = lut_scales_base + tok * static_cast<size_t>(lut_groups) + lsb_off;
+      lb[t] = lut_biases_base + tok * static_cast<size_t>(lut_groups) + lsb_off;
+    }
+
+    if (bits == 2) {
+      if (ti.has_zero_point) {
+        dispatch_kfactor_actk_avx2<2, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<2, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      } else if (ti.one_scale) {
+        dispatch_kfactor_actk_avx2<2, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<2, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      } else {
+        dispatch_kfactor_actk_avx2<2, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<2, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      }
+    } else if (bits == 4) {
+      if (ti.has_zero_point) {
+        dispatch_kfactor_actk_avx2<4, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<4, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      } else if (ti.one_scale) {
+        dispatch_kfactor_actk_avx2<4, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<4, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      } else {
+        dispatch_kfactor_actk_avx2<4, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<4, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      }
+    } else if (bits == 3) {
+      if (ti.has_zero_point) {
+        dispatch_kfactor_actk_avx2<3, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<3, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      } else if (ti.one_scale) {
+        dispatch_kfactor_actk_avx2<3, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<3, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      } else {
+        dispatch_kfactor_actk_avx2<3, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<3, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      }
+    } else {
+      if (ti.has_zero_point) {
+        dispatch_kfactor_actk_avx2<1, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<1, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      } else if (ti.one_scale) {
+        dispatch_kfactor_actk_avx2<1, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<1, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      } else {
+        dispatch_kfactor_actk_avx2<1, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_avx2<1, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+      }
+    }
+  }
+
+  const size_t elem_sz = dtype_elem_bytes(io_dtype);
+  for (int t = 0; t < NTok; ++t) {
+    uint8_t* dst = out_base +
+                   (static_cast<size_t>(tok_start + t) * static_cast<size_t>(m_half) +
+                    static_cast<size_t>(out_col_offset)) *
+                       elem_sz;
+    gather_cbits_swiglu_and_store_avx2(m_tile, bits, cbits_gate[t], cbits_up[t], dst, io_dtype);
   }
 }
 #endif  // defined(__AVX2__)
@@ -1035,11 +1192,31 @@ void TMACLinear::select_tiling(int num_threads) {
     throw std::invalid_argument("TMACLinear: group_size must be a multiple of 32");
   }
 
+  // Normalize and validate optional fused output split_sizes
+  if (config_.split_sizes.empty()) {
+    split_sizes_ = {config_.output_size};
+  } else {
+    int sum_splits = 0;
+    for (int s : config_.split_sizes) {
+      if (s <= 0 || (s % 32) != 0) {
+        throw std::invalid_argument("TMACLinear: every split_size must be a positive multiple of 32");
+      }
+      sum_splits += s;
+    }
+    if (sum_splits != config_.output_size) {
+      throw std::invalid_argument("TMACLinear: sum(split_sizes) must equal output_size");
+    }
+    split_sizes_ = config_.split_sizes;
+  }
+
   // Candidate bm values: must satisfy bm <= 512, bm % 32 == 0, bm % bits == 0,
   // (bm / bits) % 32 == 0 (ensures >= 64B output alignment per tile -> zero cache-line false sharing),
-  // and (M * bits) % bm == 0.
+  // (M * bits) % bm == 0, and every split_size % (bm / bits) == 0 so no tile ever crosses a split boundary.
+  // When QLUT (K * 4 bytes) fits inside 48 KB per-core L1D (K <= 8192), target 4 tiles/thread to minimize
+  // work-stealing tail jitter while keeping QLUT L1D-resident.
   const int m_bits = config_.output_size * config_.bits;
-  const int target_tiles = std::max(1, 2 * num_threads);
+  const int tiles_per_thread_goal = (config_.input_size <= 8192) ? 4 : 2;
+  const int target_tiles = std::max(1, tiles_per_thread_goal * num_threads);
 
   int chosen_bm = 0;
   int fallback_bm = 0;
@@ -1051,6 +1228,16 @@ void TMACLinear::select_tiling(int num_threads) {
       continue;
     }
     if ((m_bits % bm) != 0) {
+      continue;
+    }
+    bool divides_all_splits = true;
+    for (int s : split_sizes_) {
+      if ((s % m_tile) != 0) {
+        divides_all_splits = false;
+        break;
+      }
+    }
+    if (!divides_all_splits) {
       continue;
     }
     fallback_bm = bm;
@@ -1069,6 +1256,25 @@ void TMACLinear::select_tiling(int num_threads) {
 
   tiling_.bm = chosen_bm;
   tiling_.n_tile_num = m_bits / chosen_bm;
+
+  const int chosen_m_tile = chosen_bm / config_.bits;
+  tile_split_idx_.resize(static_cast<size_t>(tiling_.n_tile_num));
+  tile_split_stride_.resize(static_cast<size_t>(tiling_.n_tile_num));
+  tile_local_offset_.resize(static_cast<size_t>(tiling_.n_tile_num));
+
+  int cur_split = 0;
+  int split_start = 0;
+  for (int tile_m = 0; tile_m < tiling_.n_tile_num; ++tile_m) {
+    const int global_m = tile_m * chosen_m_tile;
+    while (cur_split + 1 < static_cast<int>(split_sizes_.size()) &&
+           global_m >= split_start + split_sizes_[static_cast<size_t>(cur_split)]) {
+      split_start += split_sizes_[static_cast<size_t>(cur_split)];
+      ++cur_split;
+    }
+    tile_split_idx_[static_cast<size_t>(tile_m)] = cur_split;
+    tile_split_stride_[static_cast<size_t>(tile_m)] = split_sizes_[static_cast<size_t>(cur_split)];
+    tile_local_offset_[static_cast<size_t>(tile_m)] = global_m - split_start;
+  }
 }
 
 void TMACLinear::ensure_workspace(int qlen) {
@@ -1243,15 +1449,48 @@ void TMACLinear::forward_binding(int qlen, intptr_t input_ptr, intptr_t output_p
   forward(qlen, reinterpret_cast<const void*>(input_ptr), reinterpret_cast<void*>(output_ptr), io_dtype, config_.pool);
 }
 
+void TMACLinear::forward_split2_binding(int qlen, intptr_t input_ptr, intptr_t out0_ptr, intptr_t out1_ptr,
+                                        TMACDtype io_dtype) {
+  void* outs[2] = {reinterpret_cast<void*>(out0_ptr), reinterpret_cast<void*>(out1_ptr)};
+  forward_split(qlen, reinterpret_cast<const void*>(input_ptr), outs, 2, io_dtype, config_.pool);
+}
+
+void TMACLinear::forward_split3_binding(int qlen, intptr_t input_ptr, intptr_t out0_ptr, intptr_t out1_ptr,
+                                        intptr_t out2_ptr, TMACDtype io_dtype) {
+  void* outs[3] = {reinterpret_cast<void*>(out0_ptr), reinterpret_cast<void*>(out1_ptr),
+                   reinterpret_cast<void*>(out2_ptr)};
+  forward_split(qlen, reinterpret_cast<const void*>(input_ptr), outs, 3, io_dtype, config_.pool);
+}
+
+void TMACLinear::forward_swiglu_binding(int qlen, intptr_t input_ptr, intptr_t output_ptr, TMACDtype io_dtype) {
+  forward_swiglu(qlen, reinterpret_cast<const void*>(input_ptr), reinterpret_cast<void*>(output_ptr), io_dtype,
+                 config_.pool);
+}
+
 void TMACLinear::forward(int qlen, const void* input, void* output, TMACDtype io_dtype, WorkerPool* override_pool) {
+  void* outs[1] = {output};
+  forward_split(qlen, input, outs, 1, io_dtype, override_pool);
+}
+
+void TMACLinear::forward_split(int qlen, const void* input, void* const* outputs, int num_outputs, TMACDtype io_dtype,
+                               WorkerPool* override_pool) {
   if (qlen <= 0) {
     return;
   }
   if (!weights_loaded_) {
-    throw std::runtime_error("TMACLinear::forward called before load_gptq_weights()");
+    throw std::runtime_error("TMACLinear::forward_split called before load_gptq_weights()");
   }
-  if (input == nullptr || output == nullptr) {
-    throw std::invalid_argument("TMACLinear::forward: input and output pointers must be non-null");
+  if (input == nullptr || outputs == nullptr || num_outputs <= 0) {
+    throw std::invalid_argument("TMACLinear::forward_split: input and outputs must be non-null");
+  }
+  const bool use_split_outputs = (num_outputs > 1);
+  if (use_split_outputs && num_outputs != static_cast<int>(split_sizes_.size())) {
+    throw std::invalid_argument("TMACLinear::forward_split: num_outputs does not match configured split_sizes");
+  }
+  for (int s = 0; s < num_outputs; ++s) {
+    if (outputs[s] == nullptr) {
+      throw std::invalid_argument("TMACLinear::forward_split: output pointer is null");
+    }
   }
 
   WorkerPool* pool = (override_pool != nullptr) ? override_pool : config_.pool;
@@ -1264,9 +1503,8 @@ void TMACLinear::forward(int qlen, const void* input, void* output, TMACDtype io
   for (int offset = 0; offset < qlen; offset += chunk_max) {
     const int cur_qlen = std::min(chunk_max, qlen - offset);
     const uint8_t* in_bytes = static_cast<const uint8_t*>(input) + static_cast<size_t>(offset) * K * elem_sz;
-    uint8_t* out_bytes = static_cast<uint8_t*>(output) + static_cast<size_t>(offset) * M * elem_sz;
 
-    // Step 1: Build activation LUTs for cur_qlen tokens
+    // Step 1: Build shared activation LUTs ONCE for cur_qlen tokens across all fused outputs
     const int act_gs = tiling_.act_group_size;
     const int groups_per_tok = K / act_gs;
     const int total_lut_groups = cur_qlen * groups_per_tok;
@@ -1295,40 +1533,40 @@ void TMACLinear::forward(int qlen, const void* input, void* output, TMACDtype io
       run_parallel_tasks(pool, total_lut_groups, build_lut_group);
     }
 
-    // Step 2: LUT-based Matrix Multiplication across M-tiles (with 4-token / 2-token weight reuse for prefill)
+    // Step 2: Single WorkerPool dispatch across all M-tiles of all fused projections
     const int bm = tiling_.bm;
     const int m_tile = bm / tiling_.bits;
     const int num_groups = K / tiling_.q_group_size;
 
 #if defined(__AVX2__)
-    // Partition cur_qlen into 4-token, 2-token, and 1-token micro-batches
     struct TokBatch {
       int start;
       int count;
     };
-    std::vector<TokBatch> batches;
-    batches.reserve(static_cast<size_t>((cur_qlen + 3) / 4 + 2));
+    constexpr int kStackBatchCap = 64;
+    TokBatch stack_batches[kStackBatchCap];
+    std::vector<TokBatch> heap_batches;
+    const int est_batches = (cur_qlen + 3) / 4 + 2;
+    TokBatch* batches_ptr = stack_batches;
+    if (est_batches > kStackBatchCap) {
+      heap_batches.resize(static_cast<size_t>(est_batches));
+      batches_ptr = heap_batches.data();
+    }
+    int n_batches = 0;
     int tok_pos = 0;
     while (tok_pos + 4 <= cur_qlen) {
-      batches.push_back({tok_pos, 4});
+      batches_ptr[n_batches++] = {tok_pos, 4};
       tok_pos += 4;
     }
     if (tok_pos + 2 <= cur_qlen) {
-      batches.push_back({tok_pos, 2});
+      batches_ptr[n_batches++] = {tok_pos, 2};
       tok_pos += 2;
     }
     if (tok_pos < cur_qlen) {
-      batches.push_back({tok_pos, 1});
+      batches_ptr[n_batches++] = {tok_pos, 1};
     }
 
-    const int n_batches = static_cast<int>(batches.size());
-    const int total_jobs = n_batches * tiling_.n_tile_num;
-
-    run_parallel_tasks(pool, total_jobs, [&](int job_id) {
-      const int b_idx = job_id / tiling_.n_tile_num;
-      const int tile_m = job_id % tiling_.n_tile_num;
-      const TokBatch tb = batches[static_cast<size_t>(b_idx)];
-
+    auto run_one_tile_batch = [&](int tile_m, const TokBatch& tb) {
       const uint8_t* a_tile = qweights_ + static_cast<size_t>(tile_m) * (static_cast<size_t>(bm) * K / 8);
       const uint16_t* sc_tile =
           tiling_.one_scale
@@ -1337,17 +1575,47 @@ void TMACLinear::forward(int qlen, const void* input, void* output, TMACDtype io
                      ? scales_ + static_cast<size_t>(tile_m) * num_groups * static_cast<size_t>(m_tile) * 2
                      : scales_ + static_cast<size_t>(tile_m) * num_groups * static_cast<size_t>(m_tile));
 
-      if (tb.count == 4) {
-        run_tile_ntok_avx2<4>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K, M, tb.start,
-                              out_bytes, io_dtype, tile_m);
-      } else if (tb.count == 2) {
-        run_tile_ntok_avx2<2>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K, M, tb.start,
-                              out_bytes, io_dtype, tile_m);
+      int out_row_stride = M;
+      int out_col_offset = tile_m * m_tile;
+      uint8_t* out_split_base = nullptr;
+      if (use_split_outputs) {
+        const int sp_idx = tile_split_idx_[static_cast<size_t>(tile_m)];
+        out_row_stride = tile_split_stride_[static_cast<size_t>(tile_m)];
+        out_col_offset = tile_local_offset_[static_cast<size_t>(tile_m)];
+        out_split_base =
+            static_cast<uint8_t*>(outputs[sp_idx]) + static_cast<size_t>(offset) * out_row_stride * elem_sz;
       } else {
-        run_tile_ntok_avx2<1>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K, M, tb.start,
-                              out_bytes, io_dtype, tile_m);
+        out_split_base = static_cast<uint8_t*>(outputs[0]) + static_cast<size_t>(offset) * M * elem_sz;
       }
-    });
+
+      if (tb.count == 4) {
+        run_tile_ntok_avx2<4>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K,
+                              out_row_stride, out_col_offset, tb.start, out_split_base, io_dtype);
+      } else if (tb.count == 2) {
+        run_tile_ntok_avx2<2>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K,
+                              out_row_stride, out_col_offset, tb.start, out_split_base, io_dtype);
+      } else {
+        run_tile_ntok_avx2<1>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K,
+                              out_row_stride, out_col_offset, tb.start, out_split_base, io_dtype);
+      }
+    };
+
+    // Weight-Tile-Outer scheduling: when there are enough M-tiles to saturate the pool, each worker pins
+    // one 262 KB weight tile in its 1.25 MB private L2 cache across all token batches (eliminating L3 thrashing).
+    if (n_batches == 1 || tiling_.n_tile_num >= 2 * count_pool_threads(pool)) {
+      run_parallel_tasks(pool, tiling_.n_tile_num, [&](int tile_m) {
+        for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
+          run_one_tile_batch(tile_m, batches_ptr[b_idx]);
+        }
+      });
+    } else {
+      const int total_jobs = tiling_.n_tile_num * n_batches;
+      run_parallel_tasks(pool, total_jobs, [&](int job_id) {
+        const int tile_m = job_id / n_batches;
+        const int b_idx = job_id % n_batches;
+        run_one_tile_batch(tile_m, batches_ptr[b_idx]);
+      });
+    }
 #else
     const int total_jobs = cur_qlen * tiling_.n_tile_num;
     run_parallel_tasks(pool, total_jobs, [&](int job_id) {
@@ -1363,10 +1631,161 @@ void TMACLinear::forward(int qlen, const void* input, void* output, TMACDtype io
       const int8_t* qlut_tok = qlut_ + static_cast<size_t>(tok) * K * 4;
       const float* ls_tok = lut_scales_ + static_cast<size_t>(tok) * groups_per_tok;
       const float* lb_tok = lut_biases_ + static_cast<size_t>(tok) * groups_per_tok;
-      uint8_t* dst =
-          out_bytes + (static_cast<size_t>(tok) * M + static_cast<size_t>(tile_m * m_tile)) * elem_sz;
+
+      uint8_t* dst = nullptr;
+      if (use_split_outputs) {
+        const int sp_idx = tile_split_idx_[static_cast<size_t>(tile_m)];
+        const int sp_stride = tile_split_stride_[static_cast<size_t>(tile_m)];
+        const int sp_col = tile_local_offset_[static_cast<size_t>(tile_m)];
+        dst = static_cast<uint8_t*>(outputs[sp_idx]) +
+              (static_cast<size_t>(offset + tok) * sp_stride + static_cast<size_t>(sp_col)) * elem_sz;
+      } else {
+        dst = static_cast<uint8_t*>(outputs[0]) +
+              (static_cast<size_t>(offset + tok) * M + static_cast<size_t>(tile_m * m_tile)) * elem_sz;
+      }
       tbl_tile_one_token_fallback(tiling_, a_tile, sc_tile, one_scale_val_, qlut_tok, ls_tok, lb_tok, K, dst, io_dtype);
     });
+#endif
+  }
+}
+
+void TMACLinear::forward_swiglu(int qlen, const void* input, void* output, TMACDtype io_dtype,
+                                WorkerPool* override_pool) {
+  if (qlen <= 0) {
+    return;
+  }
+  if (!weights_loaded_) {
+    throw std::runtime_error("TMACLinear::forward_swiglu called before load_gptq_weights()");
+  }
+  if (input == nullptr || output == nullptr) {
+    throw std::invalid_argument("TMACLinear::forward_swiglu: input and output pointers must be non-null");
+  }
+  if (split_sizes_.size() != 2 || split_sizes_[0] != split_sizes_[1]) {
+    throw std::invalid_argument("TMACLinear::forward_swiglu requires 2 equal split_sizes (Gate + Up)");
+  }
+
+  WorkerPool* pool = (override_pool != nullptr) ? override_pool : config_.pool;
+  const int chunk_max = std::max(1, workspace_max_qlen_);
+  const size_t elem_sz = dtype_elem_bytes(io_dtype);
+  const int K = config_.input_size;
+  const int m_half = split_sizes_[0];
+  const int half_tiles = tiling_.n_tile_num / 2;
+
+  for (int offset = 0; offset < qlen; offset += chunk_max) {
+    const int cur_qlen = std::min(chunk_max, qlen - offset);
+    const uint8_t* in_bytes = static_cast<const uint8_t*>(input) + static_cast<size_t>(offset) * K * elem_sz;
+    uint8_t* out_bytes = static_cast<uint8_t*>(output) + static_cast<size_t>(offset) * m_half * elem_sz;
+
+    const int act_gs = tiling_.act_group_size;
+    const int groups_per_tok = K / act_gs;
+    const int total_lut_groups = cur_qlen * groups_per_tok;
+
+    auto build_lut_group = [&](int idx) {
+      const int tok = idx / groups_per_tok;
+      const int grp = idx % groups_per_tok;
+      const uint8_t* src_grp =
+          in_bytes + (static_cast<size_t>(tok) * K + static_cast<size_t>(grp) * act_gs) * elem_sz;
+      int8_t* dst_lut = qlut_ + (static_cast<size_t>(tok) * K * 4) + static_cast<size_t>(grp) * act_gs * 4;
+      float* dst_s = lut_scales_ + static_cast<size_t>(tok) * groups_per_tok + grp;
+      float* dst_b = lut_biases_ + static_cast<size_t>(tok) * groups_per_tok + grp;
+#if defined(__AVX2__)
+      lut_ctor_one_group_avx2(src_grp, io_dtype, act_gs, dst_lut, dst_s, dst_b);
+#else
+      lut_ctor_one_group_fallback(src_grp, io_dtype, act_gs, dst_lut, dst_s, dst_b);
+#endif
+    };
+
+    if (total_lut_groups <= 256 || pool == nullptr) {
+      for (int idx = 0; idx < total_lut_groups; ++idx) {
+        build_lut_group(idx);
+      }
+    } else {
+      run_parallel_tasks(pool, total_lut_groups, build_lut_group);
+    }
+
+    const int bm = tiling_.bm;
+    const int m_tile = bm / tiling_.bits;
+    const int num_groups = K / tiling_.q_group_size;
+    const size_t tile_qw_bytes = static_cast<size_t>(bm) * K / 8;
+    const size_t tile_sc_elems =
+        tiling_.one_scale ? 0
+                          : (tiling_.has_zero_point ? static_cast<size_t>(num_groups) * m_tile * 2
+                                                    : static_cast<size_t>(num_groups) * m_tile);
+
+#if defined(__AVX2__)
+    struct TokBatch {
+      int start;
+      int count;
+    };
+    constexpr int kStackBatchCap = 64;
+    TokBatch stack_batches[kStackBatchCap];
+    std::vector<TokBatch> heap_batches;
+    const int est_batches = (cur_qlen + 3) / 4 + 2;
+    TokBatch* batches_ptr = stack_batches;
+    if (est_batches > kStackBatchCap) {
+      heap_batches.resize(static_cast<size_t>(est_batches));
+      batches_ptr = heap_batches.data();
+    }
+    int n_batches = 0;
+    int tok_pos = 0;
+    while (tok_pos + 4 <= cur_qlen) {
+      batches_ptr[n_batches++] = {tok_pos, 4};
+      tok_pos += 4;
+    }
+    if (tok_pos + 2 <= cur_qlen) {
+      batches_ptr[n_batches++] = {tok_pos, 2};
+      tok_pos += 2;
+    }
+    if (tok_pos < cur_qlen) {
+      batches_ptr[n_batches++] = {tok_pos, 1};
+    }
+
+    auto run_pair_batch = [&](int pair_tile, const TokBatch& tb) {
+      const int up_tile = half_tiles + pair_tile;
+      const uint8_t* a_gate = qweights_ + static_cast<size_t>(pair_tile) * tile_qw_bytes;
+      const uint8_t* a_up = qweights_ + static_cast<size_t>(up_tile) * tile_qw_bytes;
+      const uint16_t* sc_gate = scales_ + static_cast<size_t>(pair_tile) * tile_sc_elems;
+      const uint16_t* sc_up = scales_ + static_cast<size_t>(up_tile) * tile_sc_elems;
+      const int out_col = pair_tile * m_tile;
+
+      if (tb.count == 4) {
+        run_paired_swiglu_tile_ntok_avx2<4>(tiling_, a_gate, sc_gate, a_up, sc_up, one_scale_val_, qlut_, lut_scales_,
+                                            lut_biases_, K, m_half, out_col, tb.start, out_bytes, io_dtype);
+      } else if (tb.count == 2) {
+        run_paired_swiglu_tile_ntok_avx2<2>(tiling_, a_gate, sc_gate, a_up, sc_up, one_scale_val_, qlut_, lut_scales_,
+                                            lut_biases_, K, m_half, out_col, tb.start, out_bytes, io_dtype);
+      } else {
+        run_paired_swiglu_tile_ntok_avx2<1>(tiling_, a_gate, sc_gate, a_up, sc_up, one_scale_val_, qlut_, lut_scales_,
+                                            lut_biases_, K, m_half, out_col, tb.start, out_bytes, io_dtype);
+      }
+    };
+
+    if (n_batches == 1 || half_tiles >= 2 * count_pool_threads(pool)) {
+      run_parallel_tasks(pool, half_tiles, [&](int pair_tile) {
+        for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
+          run_pair_batch(pair_tile, batches_ptr[b_idx]);
+        }
+      });
+    } else {
+      const int total_jobs = half_tiles * n_batches;
+      run_parallel_tasks(pool, total_jobs, [&](int job_id) {
+        const int pair_tile = job_id / n_batches;
+        const int b_idx = job_id % n_batches;
+        run_pair_batch(pair_tile, batches_ptr[b_idx]);
+      });
+    }
+#else
+    std::vector<uint8_t> gate_tmp(static_cast<size_t>(cur_qlen) * m_half * elem_sz);
+    std::vector<uint8_t> up_tmp(static_cast<size_t>(cur_qlen) * m_half * elem_sz);
+    void* outs[2] = {gate_tmp.data(), up_tmp.data()};
+    forward_split(cur_qlen, in_bytes, outs, 2, io_dtype, pool);
+    const size_t total_elems = static_cast<size_t>(cur_qlen) * m_half;
+    for (size_t idx = 0; idx < total_elems; ++idx) {
+      const float g = read_elem_as_fp32(gate_tmp.data(), idx, io_dtype);
+      const float u = read_elem_as_fp32(up_tmp.data(), idx, io_dtype);
+      const float sg = (g / (1.0f + std::exp(-std::max(-87.3f, std::min(87.3f, g))))) * u;
+      write_fp32_as_elem(out_bytes, idx, sg, io_dtype);
+    }
 #endif
   }
 }

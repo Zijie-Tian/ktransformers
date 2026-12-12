@@ -920,9 +920,10 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
 
   py::class_<TMACLinearConfig>(tmac_module, "TMACLinearConfig")
       .def(py::init<>())
-      .def(py::init<int, int, int, int, bool, bool, int, WorkerPool*>(), py::arg("input_size"), py::arg("output_size"),
-           py::arg("bits") = 2, py::arg("group_size") = 64, py::arg("zero_point") = true, py::arg("gptq_v2") = true,
-           py::arg("max_qlen") = 4096, py::arg("pool") = nullptr)
+      .def(py::init<int, int, int, int, bool, bool, int, WorkerPool*, std::vector<int>>(), py::arg("input_size"),
+           py::arg("output_size"), py::arg("bits") = 2, py::arg("group_size") = 64, py::arg("zero_point") = true,
+           py::arg("gptq_v2") = true, py::arg("max_qlen") = 4096, py::arg("pool") = nullptr,
+           py::arg("split_sizes") = std::vector<int>{})
       .def_readwrite("input_size", &TMACLinearConfig::input_size)
       .def_readwrite("output_size", &TMACLinearConfig::output_size)
       .def_readwrite("bits", &TMACLinearConfig::bits)
@@ -930,7 +931,8 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def_readwrite("zero_point", &TMACLinearConfig::zero_point)
       .def_readwrite("gptq_v2", &TMACLinearConfig::gptq_v2)
       .def_readwrite("max_qlen", &TMACLinearConfig::max_qlen)
-      .def_readwrite("pool", &TMACLinearConfig::pool);
+      .def_readwrite("pool", &TMACLinearConfig::pool)
+      .def_readwrite("split_sizes", &TMACLinearConfig::split_sizes);
 
   py::class_<TMACLinear, std::shared_ptr<TMACLinear>>(tmac_module, "TMACLinear")
       .def(py::init<TMACLinearConfig>())
@@ -940,11 +942,20 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def("warm_up", &TMACLinear::warm_up, py::call_guard<py::gil_scoped_release>())
       .def("forward", &TMACLinear::forward_binding, py::arg("qlen"), py::arg("input_ptr"), py::arg("output_ptr"),
            py::arg("io_dtype") = TMACDtype::FP16, py::call_guard<py::gil_scoped_release>())
+      .def("forward_split2", &TMACLinear::forward_split2_binding, py::arg("qlen"), py::arg("input_ptr"),
+           py::arg("out0_ptr"), py::arg("out1_ptr"), py::arg("io_dtype") = TMACDtype::FP16,
+           py::call_guard<py::gil_scoped_release>())
+      .def("forward_split3", &TMACLinear::forward_split3_binding, py::arg("qlen"), py::arg("input_ptr"),
+           py::arg("out0_ptr"), py::arg("out1_ptr"), py::arg("out2_ptr"), py::arg("io_dtype") = TMACDtype::FP16,
+           py::call_guard<py::gil_scoped_release>())
+      .def("forward_swiglu", &TMACLinear::forward_swiglu_binding, py::arg("qlen"), py::arg("input_ptr"),
+           py::arg("output_ptr"), py::arg("io_dtype") = TMACDtype::FP16, py::call_guard<py::gil_scoped_release>())
       .def("warm_up_task", &TMACBindings::WarmUpBindings::cpuinfer_interface)
       .def("forward_task", &TMACBindings::ForwardBindings::cpuinfer_interface, py::arg("qlen"), py::arg("input_ptr"),
            py::arg("output_ptr"), py::arg("io_dtype") = TMACDtype::FP16)
       .def("packed_weight_bytes", &TMACLinear::packed_weight_bytes)
       .def("effective_bpw", &TMACLinear::effective_bpw)
+      .def("split_sizes", &TMACLinear::split_sizes)
       .def("tiling_info", [](const TMACLinear& self) {
         const auto& ti = self.tiling();
         py::dict d;

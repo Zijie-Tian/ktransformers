@@ -30,10 +30,12 @@ struct TMACLinearConfig {
   bool gptq_v2 = true;      // true for GPTQModel v2 (no +1 offset on qzeros), false for legacy AutoGPTQ
   int max_qlen = 4096;      // pre-allocated activation LUT workspace capacity
   WorkerPool* pool = nullptr;
+  std::vector<int> split_sizes;  // optional fused output splits (e.g. {4096, 1024, 1024} for QKV)
 
   TMACLinearConfig() = default;
   TMACLinearConfig(int input_size_, int output_size_, int bits_, int group_size_, bool zero_point_,
-                   bool gptq_v2_ = true, int max_qlen_ = 4096, WorkerPool* pool_ = nullptr)
+                   bool gptq_v2_ = true, int max_qlen_ = 4096, WorkerPool* pool_ = nullptr,
+                   std::vector<int> split_sizes_ = {})
       : input_size(input_size_),
         output_size(output_size_),
         bits(bits_),
@@ -41,7 +43,8 @@ struct TMACLinearConfig {
         zero_point(zero_point_),
         gptq_v2(gptq_v2_),
         max_qlen(max_qlen_),
-        pool(pool_) {}
+        pool(pool_),
+        split_sizes(std::move(split_sizes_)) {}
 };
 
 struct TMACTilingInfo {
@@ -77,7 +80,20 @@ class TMACLinear {
   void forward(int qlen, const void* input, void* output, TMACDtype io_dtype = TMACDtype::FP16,
                WorkerPool* override_pool = nullptr);
 
+  // Fused shared-LUT multi-output forward (writes directly into disjoint contiguous output tensors, e.g. Q/K/V or Gate/Up)
+  void forward_split(int qlen, const void* input, void* const* outputs, int num_outputs,
+                     TMACDtype io_dtype = TMACDtype::FP16, WorkerPool* override_pool = nullptr);
+
+  // Fused shared-LUT Gate+Up + in-register SwiGLU: output = SiLU(Gate(input)) * Up(input)
+  void forward_swiglu(int qlen, const void* input, void* output, TMACDtype io_dtype = TMACDtype::FP16,
+                      WorkerPool* override_pool = nullptr);
+
   void forward_binding(int qlen, intptr_t input_ptr, intptr_t output_ptr, TMACDtype io_dtype = TMACDtype::FP16);
+  void forward_split2_binding(int qlen, intptr_t input_ptr, intptr_t out0_ptr, intptr_t out1_ptr,
+                              TMACDtype io_dtype = TMACDtype::FP16);
+  void forward_split3_binding(int qlen, intptr_t input_ptr, intptr_t out0_ptr, intptr_t out1_ptr, intptr_t out2_ptr,
+                              TMACDtype io_dtype = TMACDtype::FP16);
+  void forward_swiglu_binding(int qlen, intptr_t input_ptr, intptr_t output_ptr, TMACDtype io_dtype = TMACDtype::FP16);
 
   void warm_up();
 
@@ -87,6 +103,7 @@ class TMACLinear {
     return elems > 0.0 ? (static_cast<double>(packed_weight_bytes()) * 8.0) / elems : 0.0;
   }
   const TMACTilingInfo& tiling() const { return tiling_; }
+  const std::vector<int>& split_sizes() const { return split_sizes_; }
 
  private:
   void ensure_workspace(int qlen);
@@ -95,6 +112,10 @@ class TMACLinear {
   TMACLinearConfig config_;
   TMACTilingInfo tiling_;
   bool weights_loaded_ = false;
+  std::vector<int> split_sizes_;
+  std::vector<int> tile_split_idx_;
+  std::vector<int> tile_split_stride_;
+  std::vector<int> tile_local_offset_;
 
   // 64-byte aligned packed weights & FP16 interleaved scales/zeros (true 2.500 bpw in RAM for W2G64)
   uint8_t* qweights_ = nullptr;
