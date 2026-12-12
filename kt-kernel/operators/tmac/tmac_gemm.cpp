@@ -1,7 +1,8 @@
 /**
  * @Description  : T-MAC Lookup-Table (LUT) Mixed-Precision Linear Operator for KT-Kernel
- *                 Implements closed-form online GPTQ weight bit-slicing/interleaving and
- *                 port-balanced AVX2 / ARM NEON LUT-based GEMV & GEMM kernels.
+ *                 Implements closed-form online GPTQ weight bit-slicing/interleaving,
+ *                 multi-socket NUMA-local weight sharding, and macro-dispatched
+ *                 AVX-512BW / AVX2 / ARM NEON LUT-based GEMV & GEMM kernels.
  **/
 #include "tmac_gemm.hpp"
 
@@ -11,7 +12,27 @@
 #include <cstring>
 #include <thread>
 
-#if defined(__AVX2__)
+#if defined(__linux__)
+#include <numa.h>
+#endif
+
+// Preprocessor macro dispatch for SIMD lookup-table path:
+// - Hosts supporting AVX-512BW + AVX-512F + AVX-512VL compile the 512-bit `_mm512_shuffle_epi8` path
+//   (can be forced back to AVX2 for A/B verification via `-DTMAC_FORCE_AVX2`).
+// - Hosts supporting only AVX2 compile the 256-bit `_mm256_shuffle_epi8` path.
+// - AArch64 hosts compile the ARM NEON `vqtbl1q_s8` path.
+#if defined(__AVX512BW__) && defined(__AVX512F__) && defined(__AVX512VL__) && !defined(TMAC_FORCE_AVX2)
+#define TMAC_SIMD_AVX512BW 1
+#define TMAC_SIMD_AVX2 0
+#elif defined(__AVX2__)
+#define TMAC_SIMD_AVX512BW 0
+#define TMAC_SIMD_AVX2 1
+#else
+#define TMAC_SIMD_AVX512BW 0
+#define TMAC_SIMD_AVX2 0
+#endif
+
+#if TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2
 #include <immintrin.h>
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -252,7 +273,7 @@ inline uint8_t unpack_gptq_qzero(const int32_t* qzeros, int M, int bits, int ig,
   return static_cast<uint8_t>(val & 0x7u);
 }
 
-#if defined(__AVX2__)
+#if TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2
 
 inline __m256 load8_as_fp32_avx2(const void* ptr, TMACDtype dt) {
   if (dt == TMACDtype::FP32) {
@@ -461,6 +482,363 @@ inline __m256 load8_fp16_ptr_avx2(const uint16_t* ptr) {
 #endif
 }
 
+// Fast-math-safe AVX2 exp(x) + SiLU(gate) * up (~2e-6 max relative error, clamped so -ffast-math never produces NaN)
+inline __m256 silu_mul_ps_avx2(__m256 gate, __m256 up) {
+  const __m256 zero = _mm256_setzero_ps();
+  const __m256 one = _mm256_set1_ps(1.0f);
+  __m256 x = _mm256_sub_ps(zero, gate);
+  x = _mm256_max_ps(_mm256_set1_ps(-87.3f), _mm256_min_ps(_mm256_set1_ps(87.3f), x));
+
+  const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
+  const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
+  const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187e-6f);
+
+  const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 r = _mm256_fnmadd_ps(n, ln2_hi, x);
+  r = _mm256_fnmadd_ps(n, ln2_lo, r);
+
+  __m256 p = _mm256_set1_ps(1.0f / 120.0f);
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+  p = _mm256_fmadd_ps(p, r, one);
+  p = _mm256_fmadd_ps(p, r, one);
+
+  const __m256i pow2n = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+  const __m256 exp_neg_g = _mm256_mul_ps(p, _mm256_castsi256_ps(pow2n));
+  const __m256 silu_g = _mm256_div_ps(gate, _mm256_add_ps(one, exp_neg_g));
+  return _mm256_mul_ps(silu_g, up);
+}
+
+inline __m256 gather_one_g8_avx2(int bits, const float* cbits, int g8) {
+  const __m256 vhalf = _mm256_set1_ps(0.5f);
+  if (bits == 2) {
+    return _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 16 + 0), vhalf, _mm256_load_ps(cbits + g8 * 16 + 8));
+  } else if (bits == 4) {
+    __m256 acc = _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 32 + 0), vhalf, _mm256_load_ps(cbits + g8 * 32 + 8));
+    acc = _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 32 + 16), _mm256_set1_ps(2.0f), acc);
+    return _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 32 + 24), _mm256_set1_ps(4.0f), acc);
+  } else if (bits == 3) {
+    __m256 acc = _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 24 + 0), vhalf, _mm256_load_ps(cbits + g8 * 24 + 8));
+    return _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 24 + 16), _mm256_set1_ps(2.0f), acc);
+  } else {
+    return _mm256_mul_ps(_mm256_load_ps(cbits + g8 * 8), vhalf);
+  }
+}
+
+#if TMAC_SIMD_AVX512BW
+
+inline void store16_from_fp32_avx512(void* ptr, __m512 v, TMACDtype dt) {
+  if (dt == TMACDtype::FP32) {
+    _mm512_storeu_ps(static_cast<float*>(ptr), v);
+  } else if (dt == TMACDtype::FP16) {
+    _mm256_storeu_si256(static_cast<__m256i*>(ptr), _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT));
+  } else {
+    const __m512i bits = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), _mm512_set1_epi32(1));
+    const __m512i rounded = _mm512_add_epi32(bits, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
+    const __m512i shifted = _mm512_srli_epi32(rounded, 16);
+    _mm256_storeu_si256(static_cast<__m256i*>(ptr), _mm512_cvtepi32_epi16(shifted));
+  }
+}
+
+inline __m512 load16_pair_fp16_avx512(const uint16_t* ptr_lo8, const uint16_t* ptr_hi8) {
+  if (ptr_lo8 == ptr_hi8) {
+    const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr_lo8));
+    return _mm512_cvtph_ps(_mm256_broadcastsi128_si256(h));
+  }
+  const __m128i h0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr_lo8));
+  const __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr_hi8));
+  return _mm512_cvtph_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(h0), h1, 1));
+}
+
+// Port-balanced 512-bit AVX-512BW T-MAC table-lookup kernel (`_mm512_shuffle_epi8`, 64 lookups/inst)
+template <int Kfactor, int Bits, int ActK, bool ZeroPoint, bool OneScale, int NTok>
+inline void tbl_g4_int8_float_update_avx512bw(int bm, float* __restrict__ cbits_base, int cbits_stride,
+                                              const int8_t* const* __restrict__ luts, const uint8_t* __restrict__ a,
+                                              const uint16_t* __restrict__ scales, float one_scale_val,
+                                              const float* const* __restrict__ lut_scales,
+                                              const float* const* __restrict__ lut_biases) {
+  const __m512i nib_shift = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4);
+  const __m512i nib_mask = _mm512_set1_epi8(0x0f);
+  const __m512i ones_u8 = _mm512_set1_epi8(1);
+  const __m512i perm_0123 = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+  const __m512i perm_4567 = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+
+  __m512i vec_lut[NTok][Kfactor];
+#pragma unroll
+  for (int t = 0; t < NTok; ++t) {
+#pragma unroll
+    for (int k = 0; k < Kfactor; ++k) {
+      vec_lut[t][k] =
+          _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(luts[t] + k * 16)));
+    }
+  }
+
+  const int blk64_count = (bm + 63) / 64;
+  for (int blk64 = 0; blk64 < blk64_count; ++blk64) {
+    const uint8_t* a_blk = a + static_cast<size_t>(blk64) * static_cast<size_t>(Kfactor) * 32;
+    const int bit_off = blk64 * 64;
+    const int b8_base = blk64 * 8;
+    const bool full64 = (bit_off + 64 <= bm);
+
+    const __mmask16 m01 = static_cast<__mmask16>((((b8_base + 0) % Bits == 0) ? 0x00FFu : 0u) |
+                                                 (((b8_base + 1) % Bits == 0) ? 0xFF00u : 0u));
+    const __mmask16 m23 = static_cast<__mmask16>((((b8_base + 2) % Bits == 0) ? 0x00FFu : 0u) |
+                                                 (((b8_base + 3) % Bits == 0) ? 0xFF00u : 0u));
+    const __mmask16 m45 = static_cast<__mmask16>((((b8_base + 4) % Bits == 0) ? 0x00FFu : 0u) |
+                                                 (((b8_base + 5) % Bits == 0) ? 0xFF00u : 0u));
+    const __mmask16 m67 = static_cast<__mmask16>((((b8_base + 6) % Bits == 0) ? 0x00FFu : 0u) |
+                                                 (((b8_base + 7) % Bits == 0) ? 0xFF00u : 0u));
+
+    __m512 vec_c0[NTok], vec_c1[NTok], vec_c2[NTok], vec_c3[NTok];
+    float partial_sum[NTok];
+#pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+      partial_sum[t] = -0.0f;
+    }
+
+    for (int kk = 0; kk < Kfactor; kk += ActK) {
+      __m512i acc_even[NTok];
+      __m512i acc_odd[NTok];
+
+#pragma unroll
+      for (int k = 0; k < ActK; k += 2) {
+        const __m512i raw0 = _mm512_broadcast_i64x4(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_blk + (kk + k) * 32)));
+        const __m512i raw1 = _mm512_broadcast_i64x4(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_blk + (kk + k + 1) * 32)));
+        const __m512i vec_a0 = _mm512_and_si512(_mm512_srlv_epi32(raw0, nib_shift), nib_mask);
+        const __m512i vec_a1 = _mm512_and_si512(_mm512_srlv_epi32(raw1, nib_shift), nib_mask);
+
+#pragma unroll
+        for (int t = 0; t < NTok; ++t) {
+          const __m512i v0 = _mm512_shuffle_epi8(vec_lut[t][kk + k], vec_a0);
+          const __m512i v1 = _mm512_shuffle_epi8(vec_lut[t][kk + k + 1], vec_a1);
+          const __m512i pe = _mm512_maddubs_epi16(ones_u8, _mm512_unpacklo_epi8(v0, v1));
+          const __m512i po = _mm512_maddubs_epi16(ones_u8, _mm512_unpackhi_epi8(v0, v1));
+          if (k == 0) {
+            acc_even[t] = pe;
+            acc_odd[t] = po;
+          } else {
+            acc_even[t] = _mm512_add_epi16(acc_even[t], pe);
+            acc_odd[t] = _mm512_add_epi16(acc_odd[t], po);
+          }
+        }
+      }
+
+#pragma unroll
+      for (int t = 0; t < NTok; ++t) {
+        const __m512i p0123 = _mm512_permutex2var_epi64(acc_even[t], perm_0123, acc_odd[t]);
+        const __m512i p4567 = _mm512_permutex2var_epi64(acc_even[t], perm_4567, acc_odd[t]);
+
+        const __m512 v01 = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm512_castsi512_si256(p0123)));
+        const __m512 v23 = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(p0123, 1)));
+        const __m512 v45 = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm512_castsi512_si256(p4567)));
+        const __m512 v67 = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(p4567, 1)));
+
+        const float lut_s = lut_scales[t][kk / ActK];
+        const float lut_b = lut_biases[t][kk / ActK];
+        if constexpr (ZeroPoint) {
+          partial_sum[t] += lut_b;
+        }
+        const __m512 vs = _mm512_set1_ps(lut_s);
+        const __m512 vb = _mm512_set1_ps(lut_b);
+
+        const __m512 r0 = (m01 == 0) ? _mm512_mul_ps(v01, vs) : _mm512_fmadd_ps(v01, vs, _mm512_maskz_mov_ps(m01, vb));
+        const __m512 r1 = (m23 == 0) ? _mm512_mul_ps(v23, vs) : _mm512_fmadd_ps(v23, vs, _mm512_maskz_mov_ps(m23, vb));
+        const __m512 r2 = (m45 == 0) ? _mm512_mul_ps(v45, vs) : _mm512_fmadd_ps(v45, vs, _mm512_maskz_mov_ps(m45, vb));
+        const __m512 r3 = (m67 == 0) ? _mm512_mul_ps(v67, vs) : _mm512_fmadd_ps(v67, vs, _mm512_maskz_mov_ps(m67, vb));
+
+        if (kk == 0) {
+          vec_c0[t] = r0;
+          vec_c1[t] = r1;
+          vec_c2[t] = r2;
+          vec_c3[t] = r3;
+        } else {
+          vec_c0[t] = _mm512_add_ps(vec_c0[t], r0);
+          vec_c1[t] = _mm512_add_ps(vec_c1[t], r1);
+          vec_c2[t] = _mm512_add_ps(vec_c2[t], r2);
+          vec_c3[t] = _mm512_add_ps(vec_c3[t], r3);
+        }
+      }
+    }
+
+    if constexpr (ZeroPoint) {
+      const uint16_t* s0_lo = scales + ((b8_base + 0) / Bits) * 16;
+      const uint16_t* s0_hi = scales + ((b8_base + 1) / Bits) * 16;
+      const uint16_t* s1_lo = scales + ((b8_base + 2) / Bits) * 16;
+      const uint16_t* s1_hi = scales + ((b8_base + 3) / Bits) * 16;
+      const __m512 vec_s0 = load16_pair_fp16_avx512(s0_lo, s0_hi);
+      const __m512 vec_z0 = load16_pair_fp16_avx512(s0_lo + 8, s0_hi + 8);
+      const __m512 vec_s1 = load16_pair_fp16_avx512(s1_lo, s1_hi);
+      const __m512 vec_z1 = load16_pair_fp16_avx512(s1_lo + 8, s1_hi + 8);
+
+      __m512 vec_s2 = _mm512_setzero_ps();
+      __m512 vec_z2 = _mm512_setzero_ps();
+      __m512 vec_s3 = _mm512_setzero_ps();
+      __m512 vec_z3 = _mm512_setzero_ps();
+      if (full64) {
+        const uint16_t* s2_lo = scales + ((b8_base + 4) / Bits) * 16;
+        const uint16_t* s2_hi = scales + ((b8_base + 5) / Bits) * 16;
+        const uint16_t* s3_lo = scales + ((b8_base + 6) / Bits) * 16;
+        const uint16_t* s3_hi = scales + ((b8_base + 7) / Bits) * 16;
+        vec_s2 = load16_pair_fp16_avx512(s2_lo, s2_hi);
+        vec_z2 = load16_pair_fp16_avx512(s2_lo + 8, s2_hi + 8);
+        vec_s3 = load16_pair_fp16_avx512(s3_lo, s3_hi);
+        vec_z3 = load16_pair_fp16_avx512(s3_lo + 8, s3_hi + 8);
+      }
+
+#pragma unroll
+      for (int t = 0; t < NTok; ++t) {
+        float* c = cbits_base + t * cbits_stride + bit_off;
+        const __m512 vps = _mm512_set1_ps(partial_sum[t] * 2.0f);
+        __m512 c0 = _mm512_fmadd_ps(vec_c0[t], vec_s0, _mm512_load_ps(c + 0));
+        __m512 c1 = _mm512_fmadd_ps(vec_c1[t], vec_s1, _mm512_load_ps(c + 16));
+        if (m01 != 0) c0 = _mm512_mask3_fmadd_ps(vec_z0, vps, c0, m01);
+        if (m23 != 0) c1 = _mm512_mask3_fmadd_ps(vec_z1, vps, c1, m23);
+        _mm512_store_ps(c + 0, c0);
+        _mm512_store_ps(c + 16, c1);
+
+        if (full64) {
+          __m512 c2 = _mm512_fmadd_ps(vec_c2[t], vec_s2, _mm512_load_ps(c + 32));
+          __m512 c3 = _mm512_fmadd_ps(vec_c3[t], vec_s3, _mm512_load_ps(c + 48));
+          if (m45 != 0) c2 = _mm512_mask3_fmadd_ps(vec_z2, vps, c2, m45);
+          if (m67 != 0) c3 = _mm512_mask3_fmadd_ps(vec_z3, vps, c3, m67);
+          _mm512_store_ps(c + 32, c2);
+          _mm512_store_ps(c + 48, c3);
+        }
+      }
+    } else if constexpr (OneScale) {
+      const __m512 vec_s = _mm512_set1_ps(one_scale_val);
+#pragma unroll
+      for (int t = 0; t < NTok; ++t) {
+        float* c = cbits_base + t * cbits_stride + bit_off;
+        _mm512_store_ps(c + 0, _mm512_fmadd_ps(vec_c0[t], vec_s, _mm512_load_ps(c + 0)));
+        _mm512_store_ps(c + 16, _mm512_fmadd_ps(vec_c1[t], vec_s, _mm512_load_ps(c + 16)));
+        if (full64) {
+          _mm512_store_ps(c + 32, _mm512_fmadd_ps(vec_c2[t], vec_s, _mm512_load_ps(c + 32)));
+          _mm512_store_ps(c + 48, _mm512_fmadd_ps(vec_c3[t], vec_s, _mm512_load_ps(c + 48)));
+        }
+      }
+    } else {
+      const __m512 vec_s0 = load16_pair_fp16_avx512(scales + ((b8_base + 0) / Bits) * 8,
+                                                    scales + ((b8_base + 1) / Bits) * 8);
+      const __m512 vec_s1 = load16_pair_fp16_avx512(scales + ((b8_base + 2) / Bits) * 8,
+                                                    scales + ((b8_base + 3) / Bits) * 8);
+      __m512 vec_s2 = _mm512_setzero_ps();
+      __m512 vec_s3 = _mm512_setzero_ps();
+      if (full64) {
+        vec_s2 = load16_pair_fp16_avx512(scales + ((b8_base + 4) / Bits) * 8,
+                                         scales + ((b8_base + 5) / Bits) * 8);
+        vec_s3 = load16_pair_fp16_avx512(scales + ((b8_base + 6) / Bits) * 8,
+                                         scales + ((b8_base + 7) / Bits) * 8);
+      }
+#pragma unroll
+      for (int t = 0; t < NTok; ++t) {
+        float* c = cbits_base + t * cbits_stride + bit_off;
+        _mm512_store_ps(c + 0, _mm512_fmadd_ps(vec_c0[t], vec_s0, _mm512_load_ps(c + 0)));
+        _mm512_store_ps(c + 16, _mm512_fmadd_ps(vec_c1[t], vec_s1, _mm512_load_ps(c + 16)));
+        if (full64) {
+          _mm512_store_ps(c + 32, _mm512_fmadd_ps(vec_c2[t], vec_s2, _mm512_load_ps(c + 32)));
+          _mm512_store_ps(c + 48, _mm512_fmadd_ps(vec_c3[t], vec_s3, _mm512_load_ps(c + 48)));
+        }
+      }
+    }
+  }
+}
+
+// Fast-math-safe 512-bit AVX-512F exp(x) + SiLU(gate) * up (16 channels per instruction)
+inline __m512 silu_mul_ps_avx512(__m512 gate, __m512 up) {
+  const __m512 zero = _mm512_setzero_ps();
+  const __m512 one = _mm512_set1_ps(1.0f);
+  __m512 x = _mm512_sub_ps(zero, gate);
+  x = _mm512_max_ps(_mm512_set1_ps(-87.3f), _mm512_min_ps(_mm512_set1_ps(87.3f), x));
+
+  const __m512 log2e = _mm512_set1_ps(1.4426950408889634f);
+  const __m512 ln2_hi = _mm512_set1_ps(0.693145751953125f);
+  const __m512 ln2_lo = _mm512_set1_ps(1.428606765330187e-6f);
+
+  const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m512 r = _mm512_fnmadd_ps(n, ln2_hi, x);
+  r = _mm512_fnmadd_ps(n, ln2_lo, r);
+
+  __m512 p = _mm512_set1_ps(1.0f / 120.0f);
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24.0f));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6.0f));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+  p = _mm512_fmadd_ps(p, r, one);
+  p = _mm512_fmadd_ps(p, r, one);
+
+  const __m512i pow2n = _mm512_slli_epi32(_mm512_add_epi32(_mm512_cvtps_epi32(n), _mm512_set1_epi32(127)), 23);
+  const __m512 exp_neg_g = _mm512_mul_ps(p, _mm512_castsi512_ps(pow2n));
+  const __m512 silu_g = _mm512_div_ps(gate, _mm512_add_ps(one, exp_neg_g));
+  return _mm512_mul_ps(silu_g, up);
+}
+
+inline __m512 gather_one_g16_avx512(int bits, const float* cbits, int g16) {
+  const __m512 vhalf = _mm512_set1_ps(0.5f);
+  if (bits == 2) {
+    const __m512 u0 = _mm512_load_ps(cbits + g16 * 32 + 0);
+    const __m512 u1 = _mm512_load_ps(cbits + g16 * 32 + 16);
+    const __m512 b0 = _mm512_shuffle_f32x4(u0, u1, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 b1 = _mm512_shuffle_f32x4(u0, u1, _MM_SHUFFLE(3, 2, 3, 2));
+    return _mm512_fmadd_ps(b0, vhalf, b1);
+  } else if (bits == 4) {
+    const __m512 u0 = _mm512_load_ps(cbits + g16 * 64 + 0);
+    const __m512 u1 = _mm512_load_ps(cbits + g16 * 64 + 16);
+    const __m512 u2 = _mm512_load_ps(cbits + g16 * 64 + 32);
+    const __m512 u3 = _mm512_load_ps(cbits + g16 * 64 + 48);
+    const __m512 b0 = _mm512_shuffle_f32x4(u0, u2, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 b1 = _mm512_shuffle_f32x4(u0, u2, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m512 b2 = _mm512_shuffle_f32x4(u1, u3, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m512 b3 = _mm512_shuffle_f32x4(u1, u3, _MM_SHUFFLE(3, 2, 3, 2));
+    __m512 acc = _mm512_fmadd_ps(b0, vhalf, b1);
+    acc = _mm512_fmadd_ps(b2, _mm512_set1_ps(2.0f), acc);
+    return _mm512_fmadd_ps(b3, _mm512_set1_ps(4.0f), acc);
+  } else {
+    return _mm512_mul_ps(_mm512_load_ps(cbits + g16 * 16), vhalf);
+  }
+}
+
+inline void gather_cbits_and_store_avx512bw(int m_tile, int bits, const float* cbits, uint8_t* out_tile_bytes,
+                                            TMACDtype io_dtype) {
+  if (bits == 3) {
+    const size_t step8 = 8 * dtype_elem_bytes(io_dtype);
+    for (int g8 = 0; g8 < m_tile / 8; ++g8) {
+      store8_from_fp32_avx2(out_tile_bytes + static_cast<size_t>(g8) * step8, gather_one_g8_avx2(3, cbits, g8),
+                            io_dtype);
+    }
+    return;
+  }
+  const size_t step16 = 16 * dtype_elem_bytes(io_dtype);
+  for (int g16 = 0; g16 < m_tile / 16; ++g16) {
+    store16_from_fp32_avx512(out_tile_bytes + static_cast<size_t>(g16) * step16,
+                             gather_one_g16_avx512(bits, cbits, g16), io_dtype);
+  }
+}
+
+inline void gather_cbits_swiglu_and_store_avx512bw(int m_tile, int bits, const float* cbits_gate, const float* cbits_up,
+                                                   uint8_t* out_tile_bytes, TMACDtype io_dtype) {
+  if (bits == 3) {
+    const size_t step8 = 8 * dtype_elem_bytes(io_dtype);
+    for (int g8 = 0; g8 < m_tile / 8; ++g8) {
+      const __m256 vg = gather_one_g8_avx2(3, cbits_gate, g8);
+      const __m256 vu = gather_one_g8_avx2(3, cbits_up, g8);
+      store8_from_fp32_avx2(out_tile_bytes + static_cast<size_t>(g8) * step8, silu_mul_ps_avx2(vg, vu), io_dtype);
+    }
+    return;
+  }
+  const size_t step16 = 16 * dtype_elem_bytes(io_dtype);
+  for (int g16 = 0; g16 < m_tile / 16; ++g16) {
+    const __m512 vg = gather_one_g16_avx512(bits, cbits_gate, g16);
+    const __m512 vu = gather_one_g16_avx512(bits, cbits_up, g16);
+    store16_from_fp32_avx512(out_tile_bytes + static_cast<size_t>(g16) * step16, silu_mul_ps_avx512(vg, vu), io_dtype);
+  }
+}
+
+#elif TMAC_SIMD_AVX2
+
 // Port-balanced AVX2 T-MAC table-lookup kernel for N_TOK in {1, 2, 4} tokens simultaneously
 template <int Kfactor, int Bits, int ActK, bool ZeroPoint, bool OneScale, int NTok>
 inline void tbl_g4_int8_float_update_avx2(int bm, float* __restrict__ cbits_base, int cbits_stride,
@@ -658,50 +1036,6 @@ inline void gather_cbits_and_store_avx2(int m_tile, int bits, const float* cbits
   }
 }
 
-// Fast-math-safe AVX2 exp(x) + SiLU(gate) * up (~2e-6 max relative error, clamped so -ffast-math never produces NaN)
-inline __m256 silu_mul_ps_avx2(__m256 gate, __m256 up) {
-  const __m256 zero = _mm256_setzero_ps();
-  const __m256 one = _mm256_set1_ps(1.0f);
-  __m256 x = _mm256_sub_ps(zero, gate);
-  x = _mm256_max_ps(_mm256_set1_ps(-87.3f), _mm256_min_ps(_mm256_set1_ps(87.3f), x));
-
-  const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
-  const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
-  const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187e-6f);
-
-  const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-  __m256 r = _mm256_fnmadd_ps(n, ln2_hi, x);
-  r = _mm256_fnmadd_ps(n, ln2_lo, r);
-
-  __m256 p = _mm256_set1_ps(1.0f / 120.0f);
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
-  p = _mm256_fmadd_ps(p, r, one);
-  p = _mm256_fmadd_ps(p, r, one);
-
-  const __m256i pow2n = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
-  const __m256 exp_neg_g = _mm256_mul_ps(p, _mm256_castsi256_ps(pow2n));
-  const __m256 silu_g = _mm256_div_ps(gate, _mm256_add_ps(one, exp_neg_g));
-  return _mm256_mul_ps(silu_g, up);
-}
-
-inline __m256 gather_one_g8_avx2(int bits, const float* cbits, int g8) {
-  const __m256 vhalf = _mm256_set1_ps(0.5f);
-  if (bits == 2) {
-    return _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 16 + 0), vhalf, _mm256_load_ps(cbits + g8 * 16 + 8));
-  } else if (bits == 4) {
-    __m256 acc = _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 32 + 0), vhalf, _mm256_load_ps(cbits + g8 * 32 + 8));
-    acc = _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 32 + 16), _mm256_set1_ps(2.0f), acc);
-    return _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 32 + 24), _mm256_set1_ps(4.0f), acc);
-  } else if (bits == 3) {
-    __m256 acc = _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 24 + 0), vhalf, _mm256_load_ps(cbits + g8 * 24 + 8));
-    return _mm256_fmadd_ps(_mm256_load_ps(cbits + g8 * 24 + 16), _mm256_set1_ps(2.0f), acc);
-  } else {
-    return _mm256_mul_ps(_mm256_load_ps(cbits + g8 * 8), vhalf);
-  }
-}
-
 inline void gather_cbits_swiglu_and_store_avx2(int m_tile, int bits, const float* cbits_gate, const float* cbits_up,
                                                uint8_t* out_tile_bytes, TMACDtype io_dtype) {
   const size_t step8 = 8 * dtype_elem_bytes(io_dtype);
@@ -712,10 +1046,12 @@ inline void gather_cbits_swiglu_and_store_avx2(int m_tile, int bits, const float
   }
 }
 
-#endif  // defined(__AVX2__)
+#endif  // TMAC_SIMD_AVX512BW / TMAC_SIMD_AVX2
+
+#endif  // TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2
 
 // Portable / ARM NEON fallback LUT constructor & GEMV tile kernel (used on AArch64 / non-AVX2 hosts)
-#if !defined(__AVX2__)
+#if !(TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2)
 void lut_ctor_one_group_fallback(const uint8_t* b_group_bytes, TMACDtype io_dtype, int act_group_size,
                                  int8_t* qlut_group, float* out_scale, float* out_bias) {
   const int n_grp4 = act_group_size / 4;
@@ -907,14 +1243,28 @@ void tbl_tile_one_token_fallback(const TMACTilingInfo& ti, const uint8_t* a_tile
     write_fp32_as_elem(out_tile_bytes, static_cast<size_t>(im), sum, io_dtype);
   }
 }
-#endif  // !defined(__AVX2__)
+#endif  // !(TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2)
 
-#if defined(__AVX2__)
+#if TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2
 template <int Bits, bool ZeroPoint, bool OneScale, int NTok>
-inline void dispatch_kfactor_actk_avx2(const TMACTilingInfo& ti, float* cbits_base, int cbits_stride,
-                                       const int8_t* const* luts, const uint8_t* a, const uint16_t* scales,
-                                       float one_scale_val, const float* const* lut_scales,
-                                       const float* const* lut_biases) {
+inline void dispatch_kfactor_actk_x86(const TMACTilingInfo& ti, float* cbits_base, int cbits_stride,
+                                      const int8_t* const* luts, const uint8_t* a, const uint16_t* scales,
+                                      float one_scale_val, const float* const* lut_scales,
+                                      const float* const* lut_biases) {
+#if TMAC_SIMD_AVX512BW
+  if (ti.kfactor == 16 && ti.actk == 16) {
+    tbl_g4_int8_float_update_avx512bw<16, Bits, 16, ZeroPoint, OneScale, NTok>(
+        ti.bm, cbits_base, cbits_stride, luts, a, scales, one_scale_val, lut_scales, lut_biases);
+  } else if (ti.kfactor == 8 && ti.actk == 8) {
+    tbl_g4_int8_float_update_avx512bw<8, Bits, 8, ZeroPoint, OneScale, NTok>(
+        ti.bm, cbits_base, cbits_stride, luts, a, scales, one_scale_val, lut_scales, lut_biases);
+  } else if (ti.kfactor == 16 && ti.actk == 8) {
+    tbl_g4_int8_float_update_avx512bw<16, Bits, 8, ZeroPoint, OneScale, NTok>(
+        ti.bm, cbits_base, cbits_stride, luts, a, scales, one_scale_val, lut_scales, lut_biases);
+  } else {
+    throw std::runtime_error("TMACLinear: unsupported (kfactor, actk) combination");
+  }
+#elif TMAC_SIMD_AVX2
   if (ti.kfactor == 16 && ti.actk == 16) {
     tbl_g4_int8_float_update_avx2<16, Bits, 16, ZeroPoint, OneScale, NTok>(
         ti.bm, cbits_base, cbits_stride, luts, a, scales, one_scale_val, lut_scales, lut_biases);
@@ -927,16 +1277,22 @@ inline void dispatch_kfactor_actk_avx2(const TMACTilingInfo& ti, float* cbits_ba
   } else {
     throw std::runtime_error("TMACLinear: unsupported (kfactor, actk) combination");
   }
+#endif
 }
 
 template <int NTok>
-inline void run_tile_ntok_avx2(const TMACTilingInfo& ti, const uint8_t* a_tile, const uint16_t* scales_tile,
-                               float one_scale_val, const int8_t* qlut_base, const float* lut_scales_base,
-                               const float* lut_biases_base, int K, int out_row_stride, int out_col_offset,
-                               int tok_start, uint8_t* out_split_base, TMACDtype io_dtype) {
+inline void run_tile_ntok_x86(const TMACTilingInfo& ti, const uint8_t* a_tile, const uint16_t* scales_tile,
+                              float one_scale_val, const int8_t* qlut_base, const float* lut_scales_base,
+                              const float* lut_biases_base, int K, int out_row_stride, int out_col_offset,
+                              int tok_start, uint8_t* out_split_base, TMACDtype io_dtype) {
   constexpr int kMaxBm = 512;
   alignas(64) float cbits[NTok][kMaxBm];
   const int bm = ti.bm;
+#if TMAC_SIMD_AVX512BW
+  const int alloc_bm = std::max(64, bm);
+#else
+  const int alloc_bm = bm;
+#endif
   const int bits = ti.bits;
   const int m_tile = bm / bits;
   const int kfactor = ti.kfactor;
@@ -945,11 +1301,11 @@ inline void run_tile_ntok_avx2(const TMACTilingInfo& ti, const uint8_t* a_tile, 
   const int lut_groups = K / ti.act_group_size;
 
   for (int t = 0; t < NTok; ++t) {
-    std::memset(cbits[t], 0, static_cast<size_t>(bm) * sizeof(float));
+    std::memset(cbits[t], 0, static_cast<size_t>(alloc_bm) * sizeof(float));
   }
 
   for (int k_outer = 0; k_outer < k_outer_max; ++k_outer) {
-    const uint8_t* a = a_tile + static_cast<size_t>(k_outer) * (bm * kfactor / 2);
+    const uint8_t* a = a_tile + static_cast<size_t>(k_outer) * (static_cast<size_t>(alloc_bm) * kfactor / 2);
     const uint16_t* sc =
         ti.one_scale ? scales_tile
                      : (ti.has_zero_point ? scales_tile + static_cast<size_t>(k_outer / scale_gs) * m_tile * 2
@@ -970,35 +1326,35 @@ inline void run_tile_ntok_avx2(const TMACTilingInfo& ti, const uint8_t* a_tile, 
 
     if (bits == 2) {
       if (ti.has_zero_point) {
-        dispatch_kfactor_actk_avx2<2, true, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<2, true, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       } else if (ti.one_scale) {
-        dispatch_kfactor_actk_avx2<2, false, true, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<2, false, true, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       } else {
-        dispatch_kfactor_actk_avx2<2, false, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<2, false, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       }
     } else if (bits == 4) {
       if (ti.has_zero_point) {
-        dispatch_kfactor_actk_avx2<4, true, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<4, true, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       } else if (ti.one_scale) {
-        dispatch_kfactor_actk_avx2<4, false, true, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<4, false, true, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       } else {
-        dispatch_kfactor_actk_avx2<4, false, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<4, false, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       }
     } else if (bits == 3) {
       if (ti.has_zero_point) {
-        dispatch_kfactor_actk_avx2<3, true, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<3, true, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       } else if (ti.one_scale) {
-        dispatch_kfactor_actk_avx2<3, false, true, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<3, false, true, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       } else {
-        dispatch_kfactor_actk_avx2<3, false, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<3, false, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       }
     } else if (bits == 1) {
       if (ti.has_zero_point) {
-        dispatch_kfactor_actk_avx2<1, true, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<1, true, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       } else if (ti.one_scale) {
-        dispatch_kfactor_actk_avx2<1, false, true, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<1, false, true, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       } else {
-        dispatch_kfactor_actk_avx2<1, false, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<1, false, false, NTok>(ti, &cbits[0][0], kMaxBm, luts, a, sc, one_scale_val, ls, lb);
       }
     }
   }
@@ -1009,20 +1365,29 @@ inline void run_tile_ntok_avx2(const TMACTilingInfo& ti, const uint8_t* a_tile, 
                    (static_cast<size_t>(tok_start + t) * static_cast<size_t>(out_row_stride) +
                     static_cast<size_t>(out_col_offset)) *
                        elem_sz;
+#if TMAC_SIMD_AVX512BW
+    gather_cbits_and_store_avx512bw(m_tile, bits, cbits[t], dst, io_dtype);
+#elif TMAC_SIMD_AVX2
     gather_cbits_and_store_avx2(m_tile, bits, cbits[t], dst, io_dtype);
+#endif
   }
 }
 
 template <int NTok>
-inline void run_paired_swiglu_tile_ntok_avx2(const TMACTilingInfo& ti, const uint8_t* a_gate,
-                                             const uint16_t* sc_gate, const uint8_t* a_up, const uint16_t* sc_up,
-                                             float one_scale_val, const int8_t* qlut_base, const float* lut_scales_base,
-                                             const float* lut_biases_base, int K, int m_half, int out_col_offset,
-                                             int tok_start, uint8_t* out_base, TMACDtype io_dtype) {
+inline void run_paired_swiglu_tile_ntok_x86(const TMACTilingInfo& ti, const uint8_t* a_gate,
+                                            const uint16_t* sc_gate, const uint8_t* a_up, const uint16_t* sc_up,
+                                            float one_scale_val, const int8_t* qlut_base, const float* lut_scales_base,
+                                            const float* lut_biases_base, int K, int m_half, int out_col_offset,
+                                            int tok_start, uint8_t* out_base, TMACDtype io_dtype) {
   constexpr int kMaxBm = 512;
   alignas(64) float cbits_gate[NTok][kMaxBm];
   alignas(64) float cbits_up[NTok][kMaxBm];
   const int bm = ti.bm;
+#if TMAC_SIMD_AVX512BW
+  const int alloc_bm = std::max(64, bm);
+#else
+  const int alloc_bm = bm;
+#endif
   const int bits = ti.bits;
   const int m_tile = bm / bits;
   const int kfactor = ti.kfactor;
@@ -1031,12 +1396,12 @@ inline void run_paired_swiglu_tile_ntok_avx2(const TMACTilingInfo& ti, const uin
   const int lut_groups = K / ti.act_group_size;
 
   for (int t = 0; t < NTok; ++t) {
-    std::memset(cbits_gate[t], 0, static_cast<size_t>(bm) * sizeof(float));
-    std::memset(cbits_up[t], 0, static_cast<size_t>(bm) * sizeof(float));
+    std::memset(cbits_gate[t], 0, static_cast<size_t>(alloc_bm) * sizeof(float));
+    std::memset(cbits_up[t], 0, static_cast<size_t>(alloc_bm) * sizeof(float));
   }
 
   for (int k_outer = 0; k_outer < k_outer_max; ++k_outer) {
-    const size_t a_off = static_cast<size_t>(k_outer) * (bm * kfactor / 2);
+    const size_t a_off = static_cast<size_t>(k_outer) * (static_cast<size_t>(alloc_bm) * kfactor / 2);
     const size_t sc_off = ti.one_scale ? 0
                                        : (ti.has_zero_point ? static_cast<size_t>(k_outer / scale_gs) * m_tile * 2
                                                             : static_cast<size_t>(k_outer / scale_gs) * m_tile);
@@ -1060,47 +1425,47 @@ inline void run_paired_swiglu_tile_ntok_avx2(const TMACTilingInfo& ti, const uin
 
     if (bits == 2) {
       if (ti.has_zero_point) {
-        dispatch_kfactor_actk_avx2<2, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<2, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<2, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<2, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       } else if (ti.one_scale) {
-        dispatch_kfactor_actk_avx2<2, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<2, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<2, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<2, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       } else {
-        dispatch_kfactor_actk_avx2<2, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<2, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<2, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<2, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       }
     } else if (bits == 4) {
       if (ti.has_zero_point) {
-        dispatch_kfactor_actk_avx2<4, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<4, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<4, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<4, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       } else if (ti.one_scale) {
-        dispatch_kfactor_actk_avx2<4, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<4, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<4, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<4, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       } else {
-        dispatch_kfactor_actk_avx2<4, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<4, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<4, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<4, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       }
     } else if (bits == 3) {
       if (ti.has_zero_point) {
-        dispatch_kfactor_actk_avx2<3, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<3, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<3, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<3, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       } else if (ti.one_scale) {
-        dispatch_kfactor_actk_avx2<3, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<3, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<3, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<3, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       } else {
-        dispatch_kfactor_actk_avx2<3, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<3, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<3, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<3, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       }
     } else {
       if (ti.has_zero_point) {
-        dispatch_kfactor_actk_avx2<1, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<1, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<1, true, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<1, true, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       } else if (ti.one_scale) {
-        dispatch_kfactor_actk_avx2<1, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<1, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<1, false, true, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<1, false, true, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       } else {
-        dispatch_kfactor_actk_avx2<1, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
-        dispatch_kfactor_actk_avx2<1, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<1, false, false, NTok>(ti, &cbits_gate[0][0], kMaxBm, luts, ag, sg, one_scale_val, ls, lb);
+        dispatch_kfactor_actk_x86<1, false, false, NTok>(ti, &cbits_up[0][0], kMaxBm, luts, au, su, one_scale_val, ls, lb);
       }
     }
   }
@@ -1111,12 +1476,28 @@ inline void run_paired_swiglu_tile_ntok_avx2(const TMACTilingInfo& ti, const uin
                    (static_cast<size_t>(tok_start + t) * static_cast<size_t>(m_half) +
                     static_cast<size_t>(out_col_offset)) *
                        elem_sz;
+#if TMAC_SIMD_AVX512BW
+    gather_cbits_swiglu_and_store_avx512bw(m_tile, bits, cbits_gate[t], cbits_up[t], dst, io_dtype);
+#elif TMAC_SIMD_AVX2
     gather_cbits_swiglu_and_store_avx2(m_tile, bits, cbits_gate[t], cbits_up[t], dst, io_dtype);
+#endif
   }
 }
-#endif  // defined(__AVX2__)
+#endif  // TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2
 
 }  // namespace
+
+const char* TMACLinear::simd_backend() {
+#if TMAC_SIMD_AVX512BW
+  return "avx512bw";
+#elif TMAC_SIMD_AVX2
+  return "avx2";
+#elif defined(__ARM_NEON)
+  return "neon";
+#else
+  return "scalar";
+#endif
+}
 
 TMACLinear::TMACLinear(TMACLinearConfig config) : config_(config) {
   if (config_.input_size <= 0 || config_.output_size <= 0) {
@@ -1150,15 +1531,26 @@ TMACLinear::TMACLinear(TMACLinearConfig config) : config_(config) {
   }
   scales_bytes_ = scales_count_ * sizeof(uint16_t);
 
-  qweights_ = static_cast<uint8_t*>(aligned_alloc_64(qweights_bytes_));
-  scales_ = static_cast<uint16_t*>(aligned_alloc_64(scales_bytes_));
-
+  init_weight_shards();
   ensure_workspace(std::max(1, config_.max_qlen));
 }
 
 TMACLinear::~TMACLinear() {
-  aligned_free_64(qweights_);
-  aligned_free_64(scales_);
+  for (auto& sh : shards_) {
+#if defined(__linux__)
+    if (sh.used_numa_alloc) {
+      if (sh.qweights != nullptr && sh.qweights_alloc_bytes > 0) {
+        numa_free(sh.qweights, sh.qweights_alloc_bytes);
+      }
+      if (sh.scales != nullptr && sh.scales_alloc_bytes > 0) {
+        numa_free(sh.scales, sh.scales_alloc_bytes);
+      }
+      continue;
+    }
+#endif
+    aligned_free_64(sh.qweights);
+    aligned_free_64(sh.scales);
+  }
   aligned_free_64(qlut_);
   aligned_free_64(lut_scales_);
   aligned_free_64(lut_biases_);
@@ -1208,25 +1600,29 @@ void TMACLinear::select_tiling(int num_threads) {
     }
     split_sizes_ = config_.split_sizes;
   }
+  is_paired_2split_ = (split_sizes_.size() == 2 && split_sizes_[0] == split_sizes_[1]);
 
   // Candidate bm values: must satisfy bm <= 512, bm % 32 == 0, bm % bits == 0,
   // (bm / bits) % 32 == 0 (ensures >= 64B output alignment per tile -> zero cache-line false sharing),
   // (M * bits) % bm == 0, and every split_size % (bm / bits) == 0 so no tile ever crosses a split boundary.
-  // When QLUT (K * 4 bytes) fits inside 48 KB per-core L1D (K <= 8192), target 4 tiles/thread to minimize
-  // work-stealing tail jitter while keeping QLUT L1D-resident.
+  // For AVX-512BW, prefer bm >= 64 (full 64-bit-row SIMD blocks) whenever m_bits >= 64.
   const int m_bits = config_.output_size * config_.bits;
   const int tiles_per_thread_goal = (config_.input_size <= 8192) ? 4 : 2;
   const int target_tiles = std::max(1, tiles_per_thread_goal * num_threads);
 
   int chosen_bm = 0;
   int fallback_bm = 0;
-  // Check candidates from largest (best QLUT L1/L2 reuse) down to smallest (more thread parallelism)
   const int m_tile_candidates[] = {256, 128, 64, 32};
   for (int m_tile : m_tile_candidates) {
     const int bm = m_tile * config_.bits;
     if (bm > 512 || bm < 32 || (bm % 32) != 0) {
       continue;
     }
+#if TMAC_SIMD_AVX512BW
+    if (m_bits >= 64 && bm < 64) {
+      continue;
+    }
+#endif
     if ((m_bits % bm) != 0) {
       continue;
     }
@@ -1242,7 +1638,8 @@ void TMACLinear::select_tiling(int num_threads) {
     }
     fallback_bm = bm;
     const int n_tiles = m_bits / bm;
-    if (n_tiles >= target_tiles) {
+    const int work_units = is_paired_2split_ ? (n_tiles / 2) : n_tiles;
+    if (work_units >= target_tiles) {
       chosen_bm = bm;
       break;
     }
@@ -1274,6 +1671,122 @@ void TMACLinear::select_tiling(int num_threads) {
     tile_split_idx_[static_cast<size_t>(tile_m)] = cur_split;
     tile_split_stride_[static_cast<size_t>(tile_m)] = split_sizes_[static_cast<size_t>(cur_split)];
     tile_local_offset_[static_cast<size_t>(tile_m)] = global_m - split_start;
+  }
+}
+
+void TMACLinear::init_weight_shards() {
+  const size_t k = static_cast<size_t>(config_.input_size);
+#if TMAC_SIMD_AVX512BW
+  const size_t alloc_bm = static_cast<size_t>(std::max(64, tiling_.bm));
+#else
+  const size_t alloc_bm = static_cast<size_t>(tiling_.bm);
+#endif
+  const size_t m_tile = static_cast<size_t>(tiling_.bm / tiling_.bits);
+  const size_t num_groups = k / static_cast<size_t>(tiling_.q_group_size);
+
+  tile_qw_bytes_ = (alloc_bm * k) / 8;
+  tile_sc_elems_ = tiling_.one_scale
+                       ? 0
+                       : (tiling_.has_zero_point ? num_groups * m_tile * 2 : num_groups * m_tile);
+
+  WorkerPool* pool = config_.pool;
+  const int subpools = (pool != nullptr && pool->config.subpool_count > 1) ? pool->config.subpool_count : 1;
+  shards_.resize(static_cast<size_t>(subpools));
+
+  if (subpools == 1) {
+    shards_[0].numa_node =
+        (pool != nullptr && !pool->config.subpool_numa_map.empty()) ? pool->config.subpool_numa_map[0] : -1;
+    shards_[0].tiles.resize(static_cast<size_t>(tiling_.n_tile_num));
+    for (int t = 0; t < tiling_.n_tile_num; ++t) {
+      shards_[0].tiles[static_cast<size_t>(t)] = t;
+    }
+    if (is_paired_2split_) {
+      const int half_tiles = tiling_.n_tile_num / 2;
+      shards_[0].pair_tiles.resize(static_cast<size_t>(half_tiles));
+      for (int p = 0; p < half_tiles; ++p) {
+        shards_[0].pair_tiles[static_cast<size_t>(p)] = p;
+      }
+    }
+  } else {
+    const int total_threads = count_pool_threads(pool);
+    const int total_units = is_paired_2split_ ? (tiling_.n_tile_num / 2) : tiling_.n_tile_num;
+    std::vector<int> offsets(static_cast<size_t>(subpools) + 1, 0);
+    int assigned_threads = 0;
+    for (int s = 0; s < subpools; ++s) {
+      assigned_threads += std::max(0, pool->config.subpool_thread_count[static_cast<size_t>(s)]);
+      offsets[static_cast<size_t>(s) + 1] =
+          static_cast<int>((static_cast<int64_t>(total_units) * assigned_threads) / total_threads);
+    }
+    offsets[static_cast<size_t>(subpools)] = total_units;
+
+    const int half_tiles = tiling_.n_tile_num / 2;
+    for (int s = 0; s < subpools; ++s) {
+      shards_[static_cast<size_t>(s)].numa_node = pool->config.subpool_numa_map[static_cast<size_t>(s)];
+      const int u_begin = offsets[static_cast<size_t>(s)];
+      const int u_end = offsets[static_cast<size_t>(s) + 1];
+      if (is_paired_2split_) {
+        // Co-locate paired (gate_tile = p, up_tile = half_tiles + p) on the same physical NUMA node
+        shards_[static_cast<size_t>(s)].pair_tiles.reserve(static_cast<size_t>(u_end - u_begin));
+        shards_[static_cast<size_t>(s)].tiles.reserve(static_cast<size_t>(2 * (u_end - u_begin)));
+        for (int p = u_begin; p < u_end; ++p) {
+          shards_[static_cast<size_t>(s)].pair_tiles.push_back(p);
+          shards_[static_cast<size_t>(s)].tiles.push_back(p);
+          shards_[static_cast<size_t>(s)].tiles.push_back(half_tiles + p);
+        }
+      } else {
+        shards_[static_cast<size_t>(s)].tiles.reserve(static_cast<size_t>(u_end - u_begin));
+        for (int t = u_begin; t < u_end; ++t) {
+          shards_[static_cast<size_t>(s)].tiles.push_back(t);
+        }
+      }
+    }
+  }
+
+  tile_qw_ptrs_.assign(static_cast<size_t>(tiling_.n_tile_num), nullptr);
+  tile_sc_ptrs_.assign(static_cast<size_t>(tiling_.n_tile_num), nullptr);
+
+#if defined(__linux__)
+  const bool can_numa_alloc = (subpools > 1 && numa_available() >= 0);
+#else
+  const bool can_numa_alloc = false;
+#endif
+
+  for (int s = 0; s < subpools; ++s) {
+    auto& sh = shards_[static_cast<size_t>(s)];
+    const size_t n_stiles = sh.tiles.size();
+    sh.qweights_alloc_bytes = n_stiles * tile_qw_bytes_;
+    sh.scales_alloc_bytes =
+        tiling_.one_scale ? kCacheLineAlign : (n_stiles * tile_sc_elems_ * sizeof(uint16_t));
+
+#if defined(__linux__)
+    if (can_numa_alloc && sh.numa_node >= 0) {
+      sh.used_numa_alloc = true;
+      if (sh.qweights_alloc_bytes > 0) {
+        sh.qweights = static_cast<uint8_t*>(numa_alloc_onnode(sh.qweights_alloc_bytes, sh.numa_node));
+        if (sh.qweights == nullptr) {
+          throw std::bad_alloc();
+        }
+      }
+      if (sh.scales_alloc_bytes > 0) {
+        sh.scales = static_cast<uint16_t*>(numa_alloc_onnode(sh.scales_alloc_bytes, sh.numa_node));
+        if (sh.scales == nullptr) {
+          throw std::bad_alloc();
+        }
+      }
+    } else
+#endif
+    {
+      sh.used_numa_alloc = false;
+      sh.qweights = static_cast<uint8_t*>(aligned_alloc_64(sh.qweights_alloc_bytes));
+      sh.scales = static_cast<uint16_t*>(aligned_alloc_64(sh.scales_alloc_bytes));
+    }
+
+    for (size_t local_i = 0; local_i < n_stiles; ++local_i) {
+      const int tile_m = sh.tiles[local_i];
+      tile_qw_ptrs_[static_cast<size_t>(tile_m)] = sh.qweights + local_i * tile_qw_bytes_;
+      tile_sc_ptrs_[static_cast<size_t>(tile_m)] =
+          tiling_.one_scale ? sh.scales : (sh.scales + local_i * tile_sc_elems_);
+    }
   }
 }
 
@@ -1322,19 +1835,80 @@ void TMACLinear::load_gptq_weights(intptr_t qweight_ptr, intptr_t scales_ptr, in
 
   if (tiling_.one_scale) {
     one_scale_val_ = read_elem_as_fp32(sc_raw, 0, scales_dtype);
-    scales_[0] = fp32_to_fp16_scalar(one_scale_val_);
+    const uint16_t sc_h = fp32_to_fp16_scalar(one_scale_val_);
+    for (auto& sh : shards_) {
+      if (sh.scales != nullptr) {
+        sh.scales[0] = sc_h;
+      }
+    }
   }
 
-  // Parallelize over tile_m in [0, n_tile_num): every tile owns strictly disjoint byte ranges in
-  // both qweights_ and scales_, guaranteeing zero data races without atomic operations.
+  // Parallelize over tile_m in [0, n_tile_num): every tile writes directly into its NUMA-local
+  // shard memory (first-touching pages on its owning socket when multi-NUMA is active).
   auto pack_one_tile = [&](int tile_m) {
-    uint8_t* dst_tile_qw = qweights_ + static_cast<size_t>(tile_m) * (static_cast<size_t>(bm) * K / 8);
-    const int blk32_count = bm / 32;
+    uint8_t* dst_tile_qw = tile_qw_ptrs_[static_cast<size_t>(tile_m)];
+    uint16_t* dst_tile_sc = tile_sc_ptrs_[static_cast<size_t>(tile_m)];
 
+#if TMAC_SIMD_AVX512BW
+    // 64-bit-row contiguous 32-byte blocks (`low nibbles = bit-rows 0..31`, `high nibbles = bit-rows 32..63`)
+    // matched to `_mm512_broadcast_i64x4` + `_mm512_shuffle_epi8` (zero cross-lane permute uops in hot loop)
+    const int blk64_count = (bm + 63) / 64;
+    for (int blk64 = 0; blk64 < blk64_count; ++blk64) {
+      int im_lo[32], ib_lo[32];
+      int im_hi[32], ib_hi[32];
+      const bool has_hi32 = (blk64 * 64 + 32 < bm);
+      for (int isni = 0; isni < 32; ++isni) {
+        const int r_lo = tile_m * bm + blk64 * 64 + isni;
+        const int g8_lo = r_lo / (8 * bits);
+        const int rem_lo = r_lo % (8 * bits);
+        ib_lo[isni] = rem_lo / 8;
+        im_lo[isni] = g8_lo * 8 + (rem_lo % 8);
+
+        if (has_hi32) {
+          const int r_hi = r_lo + 32;
+          const int g8_hi = r_hi / (8 * bits);
+          const int rem_hi = r_hi % (8 * bits);
+          ib_hi[isni] = rem_hi / 8;
+          im_hi[isni] = g8_hi * 8 + (rem_hi % 8);
+        } else {
+          ib_hi[isni] = 0;
+          im_hi[isni] = 0;
+        }
+      }
+
+      for (int ik_outer = 0; ik_outer < k_outer_max; ++ik_outer) {
+        for (int ikf = 0; ikf < kfactor; ++ikf) {
+          const int ik_base = (ik_outer * kfactor + ikf) * 4;
+          uint8_t* dst32 =
+              dst_tile_qw + (((static_cast<size_t>(ik_outer) * blk64_count + blk64) * kfactor + ikf) * 32);
+
+          for (int isni = 0; isni < 32; ++isni) {
+            const int c_lo = im_lo[isni];
+            const int b_lo = ib_lo[isni];
+            uint8_t nib_lo = 0;
+            for (int j = 0; j < 4; ++j) {
+              const uint8_t wv = unpack_gptq_qweight(qw, M, bits, ik_base + j, c_lo);
+              nib_lo |= static_cast<uint8_t>(((wv >> b_lo) & 1u) << j);
+            }
+
+            uint8_t nib_hi = 0;
+            if (has_hi32) {
+              const int c_hi = im_hi[isni];
+              const int b_hi = ib_hi[isni];
+              for (int j = 0; j < 4; ++j) {
+                const uint8_t wv = unpack_gptq_qweight(qw, M, bits, ik_base + j, c_hi);
+                nib_hi |= static_cast<uint8_t>(((wv >> b_hi) & 1u) << j);
+              }
+            }
+
+            dst32[isni] = static_cast<uint8_t>(nib_lo | (nib_hi << 4));
+          }
+        }
+      }
+    }
+#else
+    const int blk32_count = bm / 32;
     for (int blk32 = 0; blk32 < blk32_count; ++blk32) {
-      // Precompute (im, ib) mapping for all 32 bit-rows in this blk32:
-      // Forward map: r = (im / 8) * (8 * bits) + ib * 8 + (im % 8)
-      // Inverse map: g8 = r / (8 * bits), rem = r % (8 * bits), ib = rem / 8, im = g8 * 8 + (rem % 8)
       int im_lo[16], ib_lo[16];
       int im_hi[16], ib_hi[16];
       for (int isni = 0; isni < 16; ++isni) {
@@ -1379,19 +1953,20 @@ void TMACLinear::load_gptq_weights(intptr_t qweight_ptr, intptr_t scales_ptr, in
         }
       }
     }
+#endif
 
     // Pack FP16 scales (and fused T-MAC zero points) for channels in [tile_m * m_tile, (tile_m + 1) * m_tile)
     if (!tiling_.one_scale) {
       for (int ig = 0; ig < num_groups; ++ig) {
         if (tiling_.has_zero_point) {
-          uint16_t* dst_sc =
-              scales_ + (static_cast<size_t>(tile_m) * num_groups + ig) * (static_cast<size_t>(m_tile) * 2);
+          uint16_t* dst_sc = dst_tile_sc + static_cast<size_t>(ig) * (static_cast<size_t>(m_tile) * 2);
           for (int in_m = 0; in_m < m_tile; ++in_m) {
             const int im = tile_m * m_tile + in_m;
             const size_t sc_idx = static_cast<size_t>(ig) * M + im;
             const float s_val = read_elem_as_fp32(sc_raw, sc_idx, scales_dtype);
-            const uint16_t s_fp16 =
-                (scales_dtype == TMACDtype::FP16) ? static_cast<const uint16_t*>(sc_raw)[sc_idx] : fp32_to_fp16_scalar(s_val);
+            const uint16_t s_fp16 = (scales_dtype == TMACDtype::FP16)
+                                        ? static_cast<const uint16_t*>(sc_raw)[sc_idx]
+                                        : fp32_to_fp16_scalar(s_val);
             const float z_raw = static_cast<float>(unpack_gptq_qzero(qz, M, bits, ig, im) + zero_add);
             const float z_tmac = (z_raw - default_zero) * s_val;
             const int blk8 = in_m / 8;
@@ -1400,7 +1975,7 @@ void TMACLinear::load_gptq_weights(intptr_t qweight_ptr, intptr_t scales_ptr, in
             dst_sc[blk8 * 16 + 8 + lane] = fp32_to_fp16_scalar(z_tmac);
           }
         } else {
-          uint16_t* dst_sc = scales_ + (static_cast<size_t>(tile_m) * num_groups + ig) * static_cast<size_t>(m_tile);
+          uint16_t* dst_sc = dst_tile_sc + static_cast<size_t>(ig) * static_cast<size_t>(m_tile);
           for (int in_m = 0; in_m < m_tile; ++in_m) {
             const int im = tile_m * m_tile + in_m;
             const size_t sc_idx = static_cast<size_t>(ig) * M + im;
@@ -1413,7 +1988,17 @@ void TMACLinear::load_gptq_weights(intptr_t qweight_ptr, intptr_t scales_ptr, in
     }
   };
 
-  if (config_.pool != nullptr) {
+  if (config_.pool != nullptr && shards_.size() > 1 &&
+      config_.pool->config.subpool_count == static_cast<int>(shards_.size())) {
+    config_.pool->dispense_backend()->do_numa_job([&](int sub_id) {
+      const auto& stiles = shards_[static_cast<size_t>(sub_id)].tiles;
+      if (!stiles.empty()) {
+        config_.pool->get_subpool(sub_id)->do_work_stealing_job(
+            static_cast<int>(stiles.size()), nullptr, [&](int local_i) { pack_one_tile(stiles[static_cast<size_t>(local_i)]); },
+            nullptr);
+      }
+    });
+  } else if (config_.pool != nullptr) {
     run_parallel_tasks(config_.pool, tiling_.n_tile_num, pack_one_tile);
   } else {
     const int hw_threads = std::max(1, std::min<int>(tiling_.n_tile_num, std::thread::hardware_concurrency()));
@@ -1494,12 +2079,13 @@ void TMACLinear::forward_split(int qlen, const void* input, void* const* outputs
   }
 
   WorkerPool* pool = (override_pool != nullptr) ? override_pool : config_.pool;
+  const bool use_numa_shards =
+      (pool != nullptr && shards_.size() > 1 && pool->config.subpool_count == static_cast<int>(shards_.size()));
   const int chunk_max = std::max(1, workspace_max_qlen_);
   const size_t elem_sz = dtype_elem_bytes(io_dtype);
   const int K = config_.input_size;
   const int M = config_.output_size;
 
-  // Process in chunks of workspace_max_qlen_ so arbitrarily long sequences never reallocate in hot path
   for (int offset = 0; offset < qlen; offset += chunk_max) {
     const int cur_qlen = std::min(chunk_max, qlen - offset);
     const uint8_t* in_bytes = static_cast<const uint8_t*>(input) + static_cast<size_t>(offset) * K * elem_sz;
@@ -1517,14 +2103,13 @@ void TMACLinear::forward_split(int qlen, const void* input, void* const* outputs
       int8_t* dst_lut = qlut_ + (static_cast<size_t>(tok) * K * 4) + static_cast<size_t>(grp) * act_gs * 4;
       float* dst_s = lut_scales_ + static_cast<size_t>(tok) * groups_per_tok + grp;
       float* dst_b = lut_biases_ + static_cast<size_t>(tok) * groups_per_tok + grp;
-#if defined(__AVX2__)
+#if TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2
       lut_ctor_one_group_avx2(src_grp, io_dtype, act_gs, dst_lut, dst_s, dst_b);
 #else
       lut_ctor_one_group_fallback(src_grp, io_dtype, act_gs, dst_lut, dst_s, dst_b);
 #endif
     };
 
-    // For short qlen (e.g. qlen == 1 decode: 64..224 groups -> <1.5 us on thread 0), avoid extra barrier wakeup
     if (total_lut_groups <= 256 || pool == nullptr) {
       for (int idx = 0; idx < total_lut_groups; ++idx) {
         build_lut_group(idx);
@@ -1533,12 +2118,11 @@ void TMACLinear::forward_split(int qlen, const void* input, void* const* outputs
       run_parallel_tasks(pool, total_lut_groups, build_lut_group);
     }
 
-    // Step 2: Single WorkerPool dispatch across all M-tiles of all fused projections
+    // Step 2: Single WorkerPool dispatch across NUMA-local M-tiles
     const int bm = tiling_.bm;
     const int m_tile = bm / tiling_.bits;
-    const int num_groups = K / tiling_.q_group_size;
 
-#if defined(__AVX2__)
+#if TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2
     struct TokBatch {
       int start;
       int count;
@@ -1567,13 +2151,8 @@ void TMACLinear::forward_split(int qlen, const void* input, void* const* outputs
     }
 
     auto run_one_tile_batch = [&](int tile_m, const TokBatch& tb) {
-      const uint8_t* a_tile = qweights_ + static_cast<size_t>(tile_m) * (static_cast<size_t>(bm) * K / 8);
-      const uint16_t* sc_tile =
-          tiling_.one_scale
-              ? scales_
-              : (tiling_.has_zero_point
-                     ? scales_ + static_cast<size_t>(tile_m) * num_groups * static_cast<size_t>(m_tile) * 2
-                     : scales_ + static_cast<size_t>(tile_m) * num_groups * static_cast<size_t>(m_tile));
+      const uint8_t* a_tile = tile_qw_ptrs_[static_cast<size_t>(tile_m)];
+      const uint16_t* sc_tile = tile_sc_ptrs_[static_cast<size_t>(tile_m)];
 
       int out_row_stride = M;
       int out_col_offset = tile_m * m_tile;
@@ -1589,20 +2168,47 @@ void TMACLinear::forward_split(int qlen, const void* input, void* const* outputs
       }
 
       if (tb.count == 4) {
-        run_tile_ntok_avx2<4>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K,
-                              out_row_stride, out_col_offset, tb.start, out_split_base, io_dtype);
+        run_tile_ntok_x86<4>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K,
+                             out_row_stride, out_col_offset, tb.start, out_split_base, io_dtype);
       } else if (tb.count == 2) {
-        run_tile_ntok_avx2<2>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K,
-                              out_row_stride, out_col_offset, tb.start, out_split_base, io_dtype);
+        run_tile_ntok_x86<2>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K,
+                             out_row_stride, out_col_offset, tb.start, out_split_base, io_dtype);
       } else {
-        run_tile_ntok_avx2<1>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K,
-                              out_row_stride, out_col_offset, tb.start, out_split_base, io_dtype);
+        run_tile_ntok_x86<1>(tiling_, a_tile, sc_tile, one_scale_val_, qlut_, lut_scales_, lut_biases_, K,
+                             out_row_stride, out_col_offset, tb.start, out_split_base, io_dtype);
       }
     };
 
-    // Weight-Tile-Outer scheduling: when there are enough M-tiles to saturate the pool, each worker pins
-    // one 262 KB weight tile in its 1.25 MB private L2 cache across all token batches (eliminating L3 thrashing).
-    if (n_batches == 1 || tiling_.n_tile_num >= 2 * count_pool_threads(pool)) {
+    const bool tile_outer = (n_batches == 1 || tiling_.n_tile_num >= 2 * count_pool_threads(pool));
+    if (use_numa_shards) {
+      pool->dispense_backend()->do_numa_job([&](int sub_id) {
+        const auto& stiles = shards_[static_cast<size_t>(sub_id)].tiles;
+        if (stiles.empty()) {
+          return;
+        }
+        if (tile_outer) {
+          pool->get_subpool(sub_id)->do_work_stealing_job(
+              static_cast<int>(stiles.size()), nullptr,
+              [&](int local_i) {
+                const int tile_m = stiles[static_cast<size_t>(local_i)];
+                for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
+                  run_one_tile_batch(tile_m, batches_ptr[b_idx]);
+                }
+              },
+              nullptr);
+        } else {
+          const int sub_jobs = static_cast<int>(stiles.size()) * n_batches;
+          pool->get_subpool(sub_id)->do_work_stealing_job(
+              sub_jobs, nullptr,
+              [&](int job_id) {
+                const int tile_m = stiles[static_cast<size_t>(job_id / n_batches)];
+                const int b_idx = job_id % n_batches;
+                run_one_tile_batch(tile_m, batches_ptr[b_idx]);
+              },
+              nullptr);
+        }
+      });
+    } else if (tile_outer) {
       run_parallel_tasks(pool, tiling_.n_tile_num, [&](int tile_m) {
         for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
           run_one_tile_batch(tile_m, batches_ptr[b_idx]);
@@ -1617,17 +2223,9 @@ void TMACLinear::forward_split(int qlen, const void* input, void* const* outputs
       });
     }
 #else
-    const int total_jobs = cur_qlen * tiling_.n_tile_num;
-    run_parallel_tasks(pool, total_jobs, [&](int job_id) {
-      const int tok = job_id / tiling_.n_tile_num;
-      const int tile_m = job_id % tiling_.n_tile_num;
-      const uint8_t* a_tile = qweights_ + static_cast<size_t>(tile_m) * (static_cast<size_t>(bm) * K / 8);
-      const uint16_t* sc_tile =
-          tiling_.one_scale
-              ? scales_
-              : (tiling_.has_zero_point
-                     ? scales_ + static_cast<size_t>(tile_m) * num_groups * static_cast<size_t>(m_tile) * 2
-                     : scales_ + static_cast<size_t>(tile_m) * num_groups * static_cast<size_t>(m_tile));
+    auto run_fallback_job = [&](int tok, int tile_m) {
+      const uint8_t* a_tile = tile_qw_ptrs_[static_cast<size_t>(tile_m)];
+      const uint16_t* sc_tile = tile_sc_ptrs_[static_cast<size_t>(tile_m)];
       const int8_t* qlut_tok = qlut_ + static_cast<size_t>(tok) * K * 4;
       const float* ls_tok = lut_scales_ + static_cast<size_t>(tok) * groups_per_tok;
       const float* lb_tok = lut_biases_ + static_cast<size_t>(tok) * groups_per_tok;
@@ -1644,7 +2242,29 @@ void TMACLinear::forward_split(int qlen, const void* input, void* const* outputs
               (static_cast<size_t>(offset + tok) * M + static_cast<size_t>(tile_m * m_tile)) * elem_sz;
       }
       tbl_tile_one_token_fallback(tiling_, a_tile, sc_tile, one_scale_val_, qlut_tok, ls_tok, lb_tok, K, dst, io_dtype);
-    });
+    };
+
+    if (use_numa_shards) {
+      pool->dispense_backend()->do_numa_job([&](int sub_id) {
+        const auto& stiles = shards_[static_cast<size_t>(sub_id)].tiles;
+        const int sub_jobs = cur_qlen * static_cast<int>(stiles.size());
+        if (sub_jobs > 0) {
+          pool->get_subpool(sub_id)->do_work_stealing_job(
+              sub_jobs, nullptr,
+              [&](int job_id) {
+                const int tok = job_id / static_cast<int>(stiles.size());
+                const int tile_m = stiles[static_cast<size_t>(job_id % static_cast<int>(stiles.size()))];
+                run_fallback_job(tok, tile_m);
+              },
+              nullptr);
+        }
+      });
+    } else {
+      const int total_jobs = cur_qlen * tiling_.n_tile_num;
+      run_parallel_tasks(pool, total_jobs, [&](int job_id) {
+        run_fallback_job(job_id / tiling_.n_tile_num, job_id % tiling_.n_tile_num);
+      });
+    }
 #endif
   }
 }
@@ -1660,11 +2280,13 @@ void TMACLinear::forward_swiglu(int qlen, const void* input, void* output, TMACD
   if (input == nullptr || output == nullptr) {
     throw std::invalid_argument("TMACLinear::forward_swiglu: input and output pointers must be non-null");
   }
-  if (split_sizes_.size() != 2 || split_sizes_[0] != split_sizes_[1]) {
+  if (!is_paired_2split_) {
     throw std::invalid_argument("TMACLinear::forward_swiglu requires 2 equal split_sizes (Gate + Up)");
   }
 
   WorkerPool* pool = (override_pool != nullptr) ? override_pool : config_.pool;
+  const bool use_numa_shards =
+      (pool != nullptr && shards_.size() > 1 && pool->config.subpool_count == static_cast<int>(shards_.size()));
   const int chunk_max = std::max(1, workspace_max_qlen_);
   const size_t elem_sz = dtype_elem_bytes(io_dtype);
   const int K = config_.input_size;
@@ -1688,7 +2310,7 @@ void TMACLinear::forward_swiglu(int qlen, const void* input, void* output, TMACD
       int8_t* dst_lut = qlut_ + (static_cast<size_t>(tok) * K * 4) + static_cast<size_t>(grp) * act_gs * 4;
       float* dst_s = lut_scales_ + static_cast<size_t>(tok) * groups_per_tok + grp;
       float* dst_b = lut_biases_ + static_cast<size_t>(tok) * groups_per_tok + grp;
-#if defined(__AVX2__)
+#if TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2
       lut_ctor_one_group_avx2(src_grp, io_dtype, act_gs, dst_lut, dst_s, dst_b);
 #else
       lut_ctor_one_group_fallback(src_grp, io_dtype, act_gs, dst_lut, dst_s, dst_b);
@@ -1705,14 +2327,8 @@ void TMACLinear::forward_swiglu(int qlen, const void* input, void* output, TMACD
 
     const int bm = tiling_.bm;
     const int m_tile = bm / tiling_.bits;
-    const int num_groups = K / tiling_.q_group_size;
-    const size_t tile_qw_bytes = static_cast<size_t>(bm) * K / 8;
-    const size_t tile_sc_elems =
-        tiling_.one_scale ? 0
-                          : (tiling_.has_zero_point ? static_cast<size_t>(num_groups) * m_tile * 2
-                                                    : static_cast<size_t>(num_groups) * m_tile);
 
-#if defined(__AVX2__)
+#if TMAC_SIMD_AVX512BW || TMAC_SIMD_AVX2
     struct TokBatch {
       int start;
       int count;
@@ -1742,25 +2358,54 @@ void TMACLinear::forward_swiglu(int qlen, const void* input, void* output, TMACD
 
     auto run_pair_batch = [&](int pair_tile, const TokBatch& tb) {
       const int up_tile = half_tiles + pair_tile;
-      const uint8_t* a_gate = qweights_ + static_cast<size_t>(pair_tile) * tile_qw_bytes;
-      const uint8_t* a_up = qweights_ + static_cast<size_t>(up_tile) * tile_qw_bytes;
-      const uint16_t* sc_gate = scales_ + static_cast<size_t>(pair_tile) * tile_sc_elems;
-      const uint16_t* sc_up = scales_ + static_cast<size_t>(up_tile) * tile_sc_elems;
+      const uint8_t* a_gate = tile_qw_ptrs_[static_cast<size_t>(pair_tile)];
+      const uint8_t* a_up = tile_qw_ptrs_[static_cast<size_t>(up_tile)];
+      const uint16_t* sc_gate = tile_sc_ptrs_[static_cast<size_t>(pair_tile)];
+      const uint16_t* sc_up = tile_sc_ptrs_[static_cast<size_t>(up_tile)];
       const int out_col = pair_tile * m_tile;
 
       if (tb.count == 4) {
-        run_paired_swiglu_tile_ntok_avx2<4>(tiling_, a_gate, sc_gate, a_up, sc_up, one_scale_val_, qlut_, lut_scales_,
-                                            lut_biases_, K, m_half, out_col, tb.start, out_bytes, io_dtype);
+        run_paired_swiglu_tile_ntok_x86<4>(tiling_, a_gate, sc_gate, a_up, sc_up, one_scale_val_, qlut_, lut_scales_,
+                                           lut_biases_, K, m_half, out_col, tb.start, out_bytes, io_dtype);
       } else if (tb.count == 2) {
-        run_paired_swiglu_tile_ntok_avx2<2>(tiling_, a_gate, sc_gate, a_up, sc_up, one_scale_val_, qlut_, lut_scales_,
-                                            lut_biases_, K, m_half, out_col, tb.start, out_bytes, io_dtype);
+        run_paired_swiglu_tile_ntok_x86<2>(tiling_, a_gate, sc_gate, a_up, sc_up, one_scale_val_, qlut_, lut_scales_,
+                                           lut_biases_, K, m_half, out_col, tb.start, out_bytes, io_dtype);
       } else {
-        run_paired_swiglu_tile_ntok_avx2<1>(tiling_, a_gate, sc_gate, a_up, sc_up, one_scale_val_, qlut_, lut_scales_,
-                                            lut_biases_, K, m_half, out_col, tb.start, out_bytes, io_dtype);
+        run_paired_swiglu_tile_ntok_x86<1>(tiling_, a_gate, sc_gate, a_up, sc_up, one_scale_val_, qlut_, lut_scales_,
+                                           lut_biases_, K, m_half, out_col, tb.start, out_bytes, io_dtype);
       }
     };
 
-    if (n_batches == 1 || half_tiles >= 2 * count_pool_threads(pool)) {
+    const bool tile_outer = (n_batches == 1 || half_tiles >= 2 * count_pool_threads(pool));
+    if (use_numa_shards) {
+      pool->dispense_backend()->do_numa_job([&](int sub_id) {
+        const auto& ptiles = shards_[static_cast<size_t>(sub_id)].pair_tiles;
+        if (ptiles.empty()) {
+          return;
+        }
+        if (tile_outer) {
+          pool->get_subpool(sub_id)->do_work_stealing_job(
+              static_cast<int>(ptiles.size()), nullptr,
+              [&](int local_i) {
+                const int pair_tile = ptiles[static_cast<size_t>(local_i)];
+                for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
+                  run_pair_batch(pair_tile, batches_ptr[b_idx]);
+                }
+              },
+              nullptr);
+        } else {
+          const int sub_jobs = static_cast<int>(ptiles.size()) * n_batches;
+          pool->get_subpool(sub_id)->do_work_stealing_job(
+              sub_jobs, nullptr,
+              [&](int job_id) {
+                const int pair_tile = ptiles[static_cast<size_t>(job_id / n_batches)];
+                const int b_idx = job_id % n_batches;
+                run_pair_batch(pair_tile, batches_ptr[b_idx]);
+              },
+              nullptr);
+        }
+      });
+    } else if (tile_outer) {
       run_parallel_tasks(pool, half_tiles, [&](int pair_tile) {
         for (int b_idx = 0; b_idx < n_batches; ++b_idx) {
           run_pair_batch(pair_tile, batches_ptr[b_idx]);

@@ -1063,9 +1063,15 @@ def load_gptq_llama_model(
         _set_submodule(model, prefix, new_linear)
         handled_prefixes.add(prefix)
 
+    ext = get_kt_kernel_ext()
+    simd_backend = ext.tmac.simd_backend() if hasattr(ext, "tmac") and hasattr(ext.tmac, "simd_backend") else "unknown"
+    numa_shards = int(pool.config.subpool_count) if (pool is not None and hasattr(pool, "config")) else 1
+
     model.eval()
     meta = {
         "backend": backend,
+        "simd_backend": simd_backend if backend == "tmac" else "ggml_llamafile",
+        "numa_shards": numa_shards,
         "fuse_qkv_gate_up": bool(backend == "tmac" and fuse_qkv_gate_up),
         "num_fused_qkv": num_fused_qkv,
         "num_fused_gate_up": num_fused_gate_up,

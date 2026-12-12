@@ -13,6 +13,7 @@ if(NOT MSVC)
     option(LLAMA_F16C "llama: enable F16C" OFF)
 endif()
 option(LLAMA_AVX512_FANCY_SIMD "llama: enable AVX512-VL, AVX512-BW, AVX512-DQ, AVX512-VNNI" OFF)
+option(KTRANSFORMERS_TMAC_FORCE_AVX2 "tmac: force AVX2 LUT path (-DTMAC_FORCE_AVX2=1) even if AVX-512BW is available" OFF)
 option(KTRANSFORMERS_USE_CUDA "ktransformers: use CUDA" OFF)
 option(KTRANSFORMERS_USE_MUSA "ktransformers: use MUSA" OFF)
 option(KTRANSFORMERS_USE_ROCM "ktransformers: use ROCM" OFF)
@@ -716,6 +717,10 @@ aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/llamafile SOURCE
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/kvcache SOURCE_DIR5)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/lut_kv SOURCE_LUT_KV)
 aux_source_directory(${CMAKE_CURRENT_SOURCE_DIR}/operators/tmac SOURCE_TMAC)
+if(KTRANSFORMERS_TMAC_FORCE_AVX2)
+    add_compile_definitions(TMAC_FORCE_AVX2=1)
+    message(STATUS "T-MAC: forcing AVX2 path via TMAC_FORCE_AVX2=1")
+endif()
 # message(STATUS "SOURCE_DIR3: ${SOURCE_DIR3}")
 
 # arm64

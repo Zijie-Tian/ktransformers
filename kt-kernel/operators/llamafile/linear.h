@@ -55,8 +55,22 @@ class Linear {
   void forward(int qlen, const void* input, void* output, WorkerPool* backend);
 
  private:
+  struct NumaProjShard {
+    int numa_node = -1;
+    int task_begin = 0;
+    int task_count = 0;
+    uint8_t* proj = nullptr;
+    size_t alloc_bytes = 0;
+    bool used_numa_alloc = false;
+  };
+
+  void ensure_numa_shards(WorkerPool* backend);
+  void free_numa_shards();
+
   LinearConfig config_;
   void* proj_;  // [output_size * input_size ( /32 if quantized)]
+  WorkerPool* sharded_pool_ = nullptr;
+  std::vector<NumaProjShard> numa_shards_;
 
   float* input_fp32_;    // [group_max_len * input_size]
   uint8_t* proj_input_;  // [group_max_len * input_size *

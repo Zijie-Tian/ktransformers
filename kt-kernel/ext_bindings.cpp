@@ -912,6 +912,7 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
            py::arg("input_ptr"), py::arg("output_ptr"));
 
   auto tmac_module = m.def_submodule("tmac");
+  tmac_module.def("simd_backend", []() { return std::string(TMACLinear::simd_backend()); });
   py::enum_<TMACDtype>(tmac_module, "TMACDtype")
       .value("FP32", TMACDtype::FP32)
       .value("FP16", TMACDtype::FP16)
@@ -955,10 +956,13 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
            py::arg("output_ptr"), py::arg("io_dtype") = TMACDtype::FP16)
       .def("packed_weight_bytes", &TMACLinear::packed_weight_bytes)
       .def("effective_bpw", &TMACLinear::effective_bpw)
+      .def("numa_shards", &TMACLinear::numa_shards)
       .def("split_sizes", &TMACLinear::split_sizes)
       .def("tiling_info", [](const TMACLinear& self) {
         const auto& ti = self.tiling();
         py::dict d;
+        d["simd_backend"] = std::string(TMACLinear::simd_backend());
+        d["numa_shards"] = self.numa_shards();
         d["bm"] = ti.bm;
         d["n_tile_num"] = ti.n_tile_num;
         d["kfactor"] = ti.kfactor;

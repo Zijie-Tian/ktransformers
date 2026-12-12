@@ -1,7 +1,8 @@
 /**
  * @Description  : T-MAC Lookup-Table (LUT) Mixed-Precision Linear Operator for KT-Kernel
  *                 Supports W{1,2,3,4}A{16,32} GPTQ (symmetric & asymmetric) and BitNet weights
- *                 with AVX2 (x86_64) and ARM NEON (AArch64) backends.
+ *                 with macro-dispatched AVX-512BW / AVX2 (x86_64) and ARM NEON (AArch64) backends
+ *                 plus multi-socket NUMA-local weight sharding.
  **/
 #ifndef CPUINFER_OPERATOR_TMAC_GEMM_HPP
 #define CPUINFER_OPERATOR_TMAC_GEMM_HPP
@@ -97,29 +98,48 @@ class TMACLinear {
 
   void warm_up();
 
+  static const char* simd_backend();
+
   size_t packed_weight_bytes() const { return qweights_bytes_ + scales_bytes_; }
   double effective_bpw() const {
     const double elems = static_cast<double>(config_.input_size) * static_cast<double>(config_.output_size);
     return elems > 0.0 ? (static_cast<double>(packed_weight_bytes()) * 8.0) / elems : 0.0;
   }
+  int numa_shards() const { return static_cast<int>(shards_.size()); }
   const TMACTilingInfo& tiling() const { return tiling_; }
   const std::vector<int>& split_sizes() const { return split_sizes_; }
 
  private:
+  struct NumaWeightShard {
+    int numa_node = -1;
+    uint8_t* qweights = nullptr;
+    uint16_t* scales = nullptr;
+    size_t qweights_alloc_bytes = 0;
+    size_t scales_alloc_bytes = 0;
+    bool used_numa_alloc = false;
+    std::vector<int> tiles;       // tile_m indices owned by this NUMA subpool
+    std::vector<int> pair_tiles;  // pair_tile indices [0, half_tiles) owned by this subpool (for Gate+Up SwiGLU)
+  };
+
   void ensure_workspace(int qlen);
   void select_tiling(int num_threads);
+  void init_weight_shards();
 
   TMACLinearConfig config_;
   TMACTilingInfo tiling_;
   bool weights_loaded_ = false;
+  bool is_paired_2split_ = false;
   std::vector<int> split_sizes_;
   std::vector<int> tile_split_idx_;
   std::vector<int> tile_split_stride_;
   std::vector<int> tile_local_offset_;
 
-  // 64-byte aligned packed weights & FP16 interleaved scales/zeros (true 2.500 bpw in RAM for W2G64)
-  uint8_t* qweights_ = nullptr;
-  uint16_t* scales_ = nullptr;
+  // NUMA-sharded 64-byte/page-aligned packed weights & FP16 interleaved scales/zeros (2.500 bpw for W2G64)
+  std::vector<NumaWeightShard> shards_;
+  std::vector<uint8_t*> tile_qw_ptrs_;
+  std::vector<uint16_t*> tile_sc_ptrs_;
+  size_t tile_qw_bytes_ = 0;
+  size_t tile_sc_elems_ = 0;
   float one_scale_val_ = 1.0f;
   size_t qweights_bytes_ = 0;
   size_t scales_bytes_ = 0;
