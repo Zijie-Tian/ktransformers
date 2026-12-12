@@ -201,8 +201,9 @@ class KTMACLinear(nn.Module):
         pool=None,
         warm_up: bool = False,
     ) -> "KTMACLinear":
-        pack_factor = 32 // bits
-        in_features = qweight.shape[0] * pack_factor
+        if (qweight.shape[0] * 32) % bits != 0:
+            raise ValueError(f"qweight rows ({qweight.shape[0]}) * 32 must be divisible by bits ({bits})")
+        in_features = (qweight.shape[0] * 32) // bits
         out_features = qweight.shape[1]
         has_zp = (not sym) and (qzeros is not None) and (group_size != -1)
 
@@ -342,12 +343,13 @@ class KTMACFusedLinear(nn.Module):
     ) -> "KTMACFusedLinear":
         if len(qweights) != len(scales_list) or len(qweights) not in (2, 3):
             raise ValueError("from_gptq_tensors_list expects 2 or 3 matching GPTQ projection tuples")
-        pack_factor = 32 // bits
         k_packed = qweights[0].shape[0]
+        if (k_packed * 32) % bits != 0:
+            raise ValueError(f"qweight rows ({k_packed}) * 32 must be divisible by bits ({bits})")
         for qw in qweights:
             if qw.shape[0] != k_packed:
                 raise ValueError("All fused projections must share the same in_features")
-        in_features = k_packed * pack_factor
+        in_features = (k_packed * 32) // bits
         split_sizes = [int(qw.shape[1]) for qw in qweights]
         has_zp = (not sym) and (qzeros_list is not None) and all(qz is not None for qz in qzeros_list) and (
             group_size != -1
@@ -762,9 +764,14 @@ def _bind_fused_llama_attn_forward(attn_mod: nn.Module, fused_qkv: KTMACFusedLin
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
             key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx, cache_kwargs)
 
-        attention_interface = eager_attention_forward
-        if self.config._attn_implementation != "eager":
-            attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+        if hasattr(ALL_ATTENTION_FUNCTIONS, "get_interface"):
+            attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, eager_attention_forward
+            )
+        else:
+            attention_interface = eager_attention_forward
+            if self.config._attn_implementation != "eager":
+                attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
 
         attn_output, attn_weights = attention_interface(
             self,

@@ -150,11 +150,29 @@ void Linear::forward_many(int qlen, const void* input, void* output, WorkerPool*
 
   auto run_task = [&](int ith, void* proj_ptr) {
     float* proj_output_ptr = proj_output_ + ith * config_.stride;
-    llamafile_sgemm(config_.stride, qlen, config_.input_size / ggml_blck_size(config_.proj_type), proj_ptr,
-                    config_.input_size / ggml_blck_size(config_.proj_type), proj_input_ptr,
-                    config_.input_size / ggml_blck_size(config_.proj_type), proj_output_ptr, config_.output_size, 0, 1,
-                    GGML_TASK_TYPE_COMPUTE, config_.proj_type,
-                    ggml_internal_get_type_traits(config_.proj_type).vec_dot_type, GGML_TYPE_F32, GGML_PREC_DEFAULT);
+    const auto traits = ggml_internal_get_type_traits(config_.proj_type);
+    const bool ok = llamafile_sgemm(
+        config_.stride, qlen, config_.input_size / ggml_blck_size(config_.proj_type), proj_ptr,
+        config_.input_size / ggml_blck_size(config_.proj_type), proj_input_ptr,
+        config_.input_size / ggml_blck_size(config_.proj_type), proj_output_ptr, config_.output_size, 0, 1,
+        GGML_TASK_TYPE_COMPUTE, config_.proj_type, traits.vec_dot_type, GGML_TYPE_F32, GGML_PREC_DEFAULT);
+    if (!ok) {
+      // Fallback to GGML's SIMD `vec_dot` when `llamafile_sgemm` declines a shape/type
+      // (e.g. `GGML_TYPE_F16` with `qlen == 1` on ARM64 tinyblas).
+      const auto vec_dot = traits.vec_dot;
+      const size_t w_row_bytes = static_cast<size_t>(config_.input_size) * ggml_type_size(config_.proj_type) /
+                                 ggml_blck_size(config_.proj_type);
+      const size_t x_row_bytes = static_cast<size_t>(config_.input_size) * ggml_type_size(traits.vec_dot_type) /
+                                 ggml_blck_size(traits.vec_dot_type);
+      for (int q = 0; q < qlen; ++q) {
+        const uint8_t* x_row = static_cast<const uint8_t*>(proj_input_ptr) + static_cast<size_t>(q) * x_row_bytes;
+        float* y_row = proj_output_ + static_cast<size_t>(q) * config_.output_size + ith * config_.stride;
+        for (int r = 0; r < config_.stride; ++r) {
+          const uint8_t* w_row = static_cast<const uint8_t*>(proj_ptr) + static_cast<size_t>(r) * w_row_bytes;
+          vec_dot(config_.input_size, &y_row[r], 0, w_row, 0, x_row, 0, 1);
+        }
+      }
+    }
     if (config_.stride % ggml_blck_size(config_.hidden_type) == 0) {
       for (int i = 0; i < qlen; i++) {
         float* output_fp32_ptr = proj_output_ + i * config_.output_size + ith * config_.stride;
