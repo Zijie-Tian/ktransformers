@@ -4,9 +4,10 @@
 """
 High-level Python wrapper for KTransformers' multi-core SIMD quantized
 KV-Cache Attention operator (`kt_kernel_ext.lut_kv`):
-  - Analytical NF2-RMS Post-RoPE 2-bit Keys (2.50 bpw, `mu_k` centering + signed FWHT-128 + FP16 RMS, zero search & zero refit)
-  - 1024B `INT8` Double-LUT + 8-bit Adder -> `INT16` `idx28` -> Integer V `UE8M0` Fusion -> 128B LUT -> `MXFP4` direct pipeline
-  - Unrotated zero-search OCP MXFP4 Values (4.25 bpw) -> 3.375 bpw total KV
+  - Analytical NF1-IP (1-bit, 1.500 bpw K -> 2.875 bpw KV) & NF2-IP (2-bit, 2.500 bpw K -> 3.375 bpw KV)
+    Post-RoPE Keys (`mu_k` centering + signed FWHT-128 + FP16 inner-product optimal scale, zero search & zero refit)
+  - 512B (NF1) / 1024B (NF2) `INT8` LUT + 8-bit Adder -> `INT16` `idx28` -> Integer V `UE8M0` Fusion -> 128B LUT -> `MXFP4`
+  - Unrotated zero-search OCP MXFP4 Values (4.250 bpw)
   - Standard BLASST dynamic block sparsity + NUMA-local 128-token Paged KV Pool (aligned with KT Q4_0)
 
 Provides:
@@ -364,6 +365,7 @@ class KTLutKVCache(Cache):
         shuffle_page_pool: bool = False,
         record_timing: bool = False,
         page_size: int = 128,
+        k_bits: int = 2,
     ) -> None:
         if _HAS_TRANSFORMERS:
             super().__init__(layers=[])
@@ -375,6 +377,9 @@ class KTLutKVCache(Cache):
         self.page_size = int(page_size)
         if self.page_size < 64 or self.page_size % 64 != 0:
             raise ValueError(f"page_size must be a positive multiple of 64, got {self.page_size}")
+        self.k_bits = int(k_bits)
+        if self.k_bits not in (1, 2):
+            raise ValueError(f"k_bits must be 1 (NF1-IP) or 2 (NF2-IP), got {self.k_bits}")
         self.max_seq_len = int(max_seq_len)
         self.max_pages = max(1, (self.max_seq_len + self.page_size - 1) // self.page_size + 1)
         self.blasst_a = float(blasst_a)
@@ -409,6 +414,7 @@ class KTLutKVCache(Cache):
             self.enable_split_kv,
             self.cpuinfer.backend_,
             self.page_size,
+            self.k_bits,
         )
         self.op = self.ext.lut_kv.TP_LUT_KV(cfg)
 
@@ -460,8 +466,8 @@ class KTLutKVCache(Cache):
             payload = calib_source
 
         fmt = payload.get("format", "lutattn_nf2_v1")
-        if fmt != "lutattn_nf2_v1":
-            raise ValueError(f"Expected lutattn_nf2_v1 calibration payload, got format={fmt!r}")
+        if fmt not in ("lutattn_nf2_v1", "lutattn_nf1_v1"):
+            raise ValueError(f"Expected lutattn_nf2_v1/lutattn_nf1_v1 calibration payload, got format={fmt!r}")
         seed_base = int(payload.get("had_sign_seed_base", 314159))
         if seed_base != 314159:
             raise ValueError(f"KTLutKVCache requires had_sign_seed_base == 314159, got {seed_base}")

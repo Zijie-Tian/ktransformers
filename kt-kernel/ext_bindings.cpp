@@ -1528,10 +1528,11 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
 
   py::class_<LUTKVConfig>(lut_kv_module, "LUTKVConfig")
       .def(py::init<>())
-      .def(py::init<int, int, int, int, float, int, WorkerPool*, int>(), py::arg("layer_num"),
+      .def(py::init<int, int, int, int, float, int, WorkerPool*, int, int>(), py::arg("layer_num"),
            py::arg("q_head_num"), py::arg("kv_head_num"), py::arg("max_pages"),
            py::arg("blasst_a") = static_cast<float>(LUT_KV_BLASST_DISABLED), py::arg("enable_split_kv") = 1,
-           py::arg("pool") = static_cast<WorkerPool*>(nullptr), py::arg("page_size") = kLUTKVDefaultPageSize)
+           py::arg("pool") = static_cast<WorkerPool*>(nullptr), py::arg("page_size") = kLUTKVDefaultPageSize,
+           py::arg("k_bits") = static_cast<int>(LUT_KV_DEFAULT_K_BITS))
       .def_readwrite("layer_num", &LUTKVConfig::layer_num)
       .def_readwrite("q_head_num", &LUTKVConfig::q_head_num)
       .def_readwrite("kv_head_num", &LUTKVConfig::kv_head_num)
@@ -1540,13 +1541,15 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def_readwrite("max_pages", &LUTKVConfig::max_pages)
       .def_readwrite("blasst_a", &LUTKVConfig::blasst_a)
       .def_readwrite("enable_split_kv", &LUTKVConfig::enable_split_kv)
-      .def_readwrite("pool", &LUTKVConfig::pool);
+      .def_readwrite("pool", &LUTKVConfig::pool)
+      .def_readwrite("k_bits", &LUTKVConfig::k_bits);
 
   py::class_<TP_LUT_KV, std::shared_ptr<TP_LUT_KV>>(lut_kv_module, "TP_LUT_KV")
       .def(py::init([](LUTKVConfig config) { return std::make_shared<TP_LUT_KV>(config); }), py::arg("config"))
       .def("has_avx512", &TP_LUT_KV::has_avx512)
       .def("has_neon_dotprod", &TP_LUT_KV::has_neon_dotprod)
       .def("tp_count", &TP_LUT_KV::get_tp_count)
+      .def("k_bits", &TP_LUT_KV::get_k_bits)
       .def("allocated_bytes", &TP_LUT_KV::allocated_bytes)
       .def("set_profile_enabled", &TP_LUT_KV::set_profile_enabled, py::arg("enabled"))
       .def("reset_profile", &TP_LUT_KV::reset_profile)

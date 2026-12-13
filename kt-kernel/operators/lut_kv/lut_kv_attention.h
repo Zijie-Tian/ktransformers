@@ -20,10 +20,13 @@ extern "C" {
 /* ========================================================================== *
  * Single-Core SIMD Hybrid KV-Cache Attention (`LUTAttn`, `D_HEAD = 128`)     *
  *                                                                            *
- * Implements the canonical `lutattn` (`NF2-RMS` K + unrotated MXFP4 V)       *
- * KV-cache quantization and fused SIMD decode pipeline:                      *
- *   1. Steady-State Format : `G = 32` (`K = 2.50 bpw`, `V = 4.25 bpw`,       *
- *                            `KV = 3.375 bpw`).                              *
+ * Implements the canonical `lutattn` (`NF2-IP` 2-bit / `NF1-IP` 1-bit K +    *
+ * unrotated MXFP4 V) KV-cache quantization and fused SIMD decode pipeline:   *
+ *   1. Steady-State Format : `G = 32`                                        *
+ *                            - `NF2-IP` (`k_bits = 2`): `K = 2.50 bpw`,      *
+ *                              `V = 4.25 bpw`, `KV = 3.375 bpw`.             *
+ *                            - `NF1-IP` (`k_bits = 1`): `K = 1.50 bpw`,      *
+ *                              `V = 4.25 bpw`, `KV = 2.875 bpw`.             *
  *   2. Offline Centering   : Subtract static per-head post-RoPE channel mean *
  *                            `mu_k[128]` (compensated in raw tail via single *
  *                            scalar `q_mu_log2 = (q . mu_k) * scale * log2e`,*
@@ -31,13 +34,16 @@ extern "C" {
  *   3. Signed FWHT (`had`) : Model-agnostic orthogonal transform             *
  *                            `y = ((k - mu_k) * s) @ H` via O(D log D) FWHT  *
  *                            with fixed seed `314159 + D` sign vector `s`.   *
- *   4. Analytical NF2-RMS K: 4 x 32-dim groups; zero-search, zero-refit      *
- *                            FP16 group RMS `sigma_b = sqrt(mean(y^2)+1e-12)`*
- *                            with N(0,1) 4-level Lloyd-Max codebook          *
- *                            `[-1.51041761, -0.45278003, +0.45278003,        *
- *                              +1.51041761]` and threshold `tau_+ = 0.981599`*
- *                            paired into adjacent 2-channel 4-bit nibbles,   *
- *                            scored via 1024B INT8 double-LUT + 8-bit adder. *
+ *   4. Inner-Product K     : 4 x 32-dim groups with FP16 IP scale            *
+ *                            `scale_b = ||y_b||^2 / <y_b, c_b>` (0 if zero): *
+ *                            - `NF2-IP`: RMS-thresholded 4-level Lloyd-Max   *
+ *                              codebook `[-1.51041761, -0.45278003,          *
+ *                              +0.45278003, +1.51041761]`, 2 channels/nibble,*
+ *                              scored via 1024B INT8 LUT.                    *
+ *                            - `NF1-IP`: sign codebook `{-1, +1}`            *
+ *                              (`c = y > 0 ? +1 : -1`, `scale = ||y||_2^2 /  *
+ *                              ||y||_1`), 4 channels/nibble, scored via      *
+ *                              512B INT8 LUT (half K codes & half lookups).  *
  *   5. MXFP4 V + BLASST    : 100% unrotated zero-search OCP MXFP4 V          *
  *                            (`4.25 bpw`) + `expf`-free 128-entry LUT        *
  *                            Softmax + optional BLASST (arXiv:2512.12087)    *
@@ -48,6 +54,9 @@ enum {
     LUT_KV_D_HEAD             = 128,
     LUT_KV_GROUP              = 32,
     LUT_KV_PAGE_TOKENS        = 64,
+    LUT_KV_K_BITS_NF1         = 1,
+    LUT_KV_K_BITS_NF2         = 2,
+    LUT_KV_DEFAULT_K_BITS     = 2,
     LUT_KV_DEFAULT_SINK       = 0,
     LUT_KV_DEFAULT_RESIDUAL_K = 128,
     LUT_KV_DEFAULT_CALIB_SKIP = 4,
@@ -68,7 +77,7 @@ typedef struct {
     float mu_k[LUT_KV_D_HEAD]; /* Per-channel post-RoPE K mean */
 } lut_kv_calib_t;
 
-/* 64-token quantized Key page: 2048B codes + 512B FP16 RMS scales = 2560B (2.50 bpw).
+/* 64-token NF2-IP (2-bit) quantized Key page: 2048B codes + 512B FP16 IP scales = 2560B (2.50 bpw).
  * `codes[b][sg]` uses an even/odd byte interleave (`2*k` = tok `k`, `2*k+1` = tok `k+32`)
  * and pairs adjacent 2-bit NF2 indices into 4-bit nibbles:
  *   `lo = idx[4*sg + 0] | (idx[4*sg + 1] << 2)`
@@ -77,8 +86,20 @@ typedef struct {
  */
 typedef struct {
     uint8_t  codes[4][8][64];       /* [b=0..3 (G=32)][sg=0..7 (g=4)][even/odd interleaved 64B] */
-    uint16_t half_scales[4][64];    /* IEEE FP16 group RMS sigma_b per [b=0..3][t=0..63]        */
+    uint16_t half_scales[4][64];    /* IEEE FP16 group IP scale per [b=0..3][t=0..63]           */
 } lut_k_page64_t;
+
+/* 64-token NF1-IP (1-bit) quantized Key page: 1024B codes + 512B FP16 IP scales = 1536B (1.50 bpw).
+ * `codes[b][sg]` uses the same even/odd token byte interleave (`2*k` = tok `k`, `2*k+1` = tok `k+32`)
+ * and packs 8 consecutive 1-bit sign indices (`s_m = (y > 0.0f) ? 1 : 0`) into two 4-bit nibbles:
+ *   `lo = s[8*sg + 0] | (s[8*sg + 1] << 1) | (s[8*sg + 2] << 2) | (s[8*sg + 3] << 3)`
+ *   `hi = s[8*sg + 4] | (s[8*sg + 5] << 1) | (s[8*sg + 6] << 2) | (s[8*sg + 7] << 3)`
+ *   `codes[b][sg][slot] = lo | (hi << 4)`.
+ */
+typedef struct {
+    uint8_t  codes[4][4][64];       /* [b=0..3 (G=32)][sg=0..3 (g=8)][even/odd interleaved 64B] */
+    uint16_t half_scales[4][64];    /* IEEE FP16 group IP scale per [b=0..3][t=0..63]           */
+} lut_k_nf1_page64_t;
 
 /* 64-token quantized Value page: 4096B VNNI nibbles + 256B UE8M0 = 4352B (4.25 bpw). */
 typedef struct {
@@ -86,25 +107,27 @@ typedef struct {
     uint8_t exp[2][4][32];          /* [sub=0..1 (32 tok)][b=0..3 (32 ch)][t=0..31] UE8M0       */
 } lut_v_page64_t;
 
-/* Multi-page single-KV-head cache container for `lutattn` NF2-RMS K + Unrotated MXFP4 V. */
+/* Multi-page single-KV-head cache container for `lutattn` NF1-IP / NF2-IP K + Unrotated MXFP4 V. */
 typedef struct {
-    lut_k_page64_t *k_pages;        /* 64B-aligned array of quantized 64-token K pages          */
-    lut_v_page64_t *v_pages;        /* 64B-aligned array of quantized 64-token V pages          */
-    float          *k_sink;         /* 64B-aligned raw FP16-rounded sink K [sink_tokens*128]    */
-    float          *k_tail;         /* 64B-aligned raw FP16-rounded tail K [max_tail*128]       */
-    float          *k_pending_raw;  /* Reserved staging pointer for incremental page sealing    */
-    float          *v_pending_raw;  /* Reserved staging pointer for incremental page sealing    */
-    float           mu_k[LUT_KV_D_HEAD]; /* Offline channel mean (original channel order)       */
-    int             has_calib;      /* 0 = zero mean, 1 = calibrated                            */
-    int             sink_tokens;    /* Configured sink token count (`0..LUT_KV_MAX_SINK`, def 0)*/
-    int             k_sink_len;     /* Active FP16 sink tokens overriding page 0 `[0..k_sink_len)`*/
-    int             num_full_k_pages;
-    int             num_full_v_pages;
-    int             k_tail_len;     /* Active raw unrotated FP16 tail K tokens                  */
-    int             v_tail_len;     /* Partial V tokens (<64) packed into trailing v_pages slot */
-    int             l_kv;           /* Total cached tokens                                      */
-    int             max_tokens;
-    int             residual_k;     /* K flush unit / FP16 residual window (default 128; 0=none)*/
+    lut_k_page64_t     *k_pages;     /* 64B-aligned array of 64-token NF2-IP K pages (k_bits==2) */
+    lut_k_nf1_page64_t *k_nf1_pages; /* 64B-aligned array of 64-token NF1-IP K pages (k_bits==1) */
+    lut_v_page64_t     *v_pages;     /* 64B-aligned array of quantized 64-token V pages          */
+    float              *k_sink;      /* 64B-aligned raw FP16-rounded sink K [sink_tokens*128]    */
+    float              *k_tail;      /* 64B-aligned raw FP16-rounded tail K [max_tail*128]       */
+    float              *k_pending_raw; /* Reserved staging pointer for incremental page sealing  */
+    float              *v_pending_raw; /* Reserved staging pointer for incremental page sealing  */
+    float               mu_k[LUT_KV_D_HEAD]; /* Offline channel mean (original channel order)    */
+    int                 k_bits;      /* 1 = NF1-IP (1.50 bpw K), 2 = NF2-IP (2.50 bpw K, def)   */
+    int                 has_calib;   /* 0 = zero mean, 1 = calibrated                            */
+    int                 sink_tokens; /* Configured sink token count (`0..LUT_KV_MAX_SINK`, def 0)*/
+    int                 k_sink_len;  /* Active FP16 sink tokens overriding page 0 `[0..k_sink_len)`*/
+    int                 num_full_k_pages;
+    int                 num_full_v_pages;
+    int                 k_tail_len;  /* Active raw unrotated FP16 tail K tokens                  */
+    int                 v_tail_len;  /* Partial V tokens (<64) packed into trailing v_pages slot */
+    int                 l_kv;        /* Total cached tokens                                      */
+    int                 max_tokens;
+    int                 residual_k;  /* K flush unit / FP16 residual window (default 128; 0=none)*/
 } lut_kv_cache_t;
 
 /* Optional runtime telemetry for BLASST pruning & timing breakdown. */
@@ -175,6 +198,8 @@ int lut_kv_calibrate_lutattn(const float * LUT_KV_RESTRICT k_calib,
                              lut_kv_calib_t * LUT_KV_RESTRICT calib_out);
 
 /* Allocate and initialize a single-KV-head cache for up to `max_tokens`.
+ * `lut_kv_cache_init` defaults to `k_bits = 2` (`NF2-IP`); use `lut_kv_cache_init_kbits`
+ * to select `k_bits = 1` (`NF1-IP`, 1.50 bpw K) or `k_bits = 2` (`NF2-IP`, 2.50 bpw K).
  * Recommended defaults: `sink_tokens = LUT_KV_DEFAULT_SINK` (0),
  * `residual_k = LUT_KV_DEFAULT_RESIDUAL_K` (128).
  */
@@ -182,6 +207,11 @@ int  lut_kv_cache_init(lut_kv_cache_t * LUT_KV_RESTRICT cache,
                        int max_tokens,
                        int sink_tokens,
                        int residual_k);
+int  lut_kv_cache_init_kbits(lut_kv_cache_t * LUT_KV_RESTRICT cache,
+                             int max_tokens,
+                             int sink_tokens,
+                             int residual_k,
+                             int k_bits);
 void lut_kv_cache_free(lut_kv_cache_t * LUT_KV_RESTRICT cache);
 
 /* Install offline LUTAttn calibration (`mu_k`) on `cache`.
@@ -239,6 +269,23 @@ int lut_kv_attention_decode(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
                             float * LUT_KV_RESTRICT out,
                             lut_kv_profile_t * LUT_KV_RESTRICT prof);
 
+/* Pure QK^T scoring (`prepare_q` + quantized K-page LUT scoring + optional FP16 sink/tail)
+ * writing compact `int16_t` `idx28` scores (`1` unit = `(1/28) * log2`, padded with `INT16_MIN`
+ * up to `ceil(l_kv / 64) * 64` per query) into `scores_idx28_out` (`[n_q, n_pages * 64]`).
+ * Isolates K-cache bandwidth & LUT QK compute without loading V pages or running Softmax/PV.
+ */
+int lut_kv_qk_decode_scalar(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
+                            const float * LUT_KV_RESTRICT q_in,
+                            int n_q,
+                            float scale,
+                            int16_t * LUT_KV_RESTRICT scores_idx28_out);
+
+int lut_kv_qk_decode(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
+                     const float * LUT_KV_RESTRICT q_in,
+                     int n_q,
+                     float scale,
+                     int16_t * LUT_KV_RESTRICT scores_idx28_out);
+
 /* ========================================================================== *
  * Page-Level Pack & Paged / Split-KV Attention Primitives                    *
  * ========================================================================== */
@@ -264,7 +311,7 @@ typedef struct {
     float denominator;  /* Running sum of 2^(s - row_max)                         */
 } lut_kv_partial_t;
 
-/* Pack `count` (`1..64`) raw post-RoPE K rows into a single 64-token LUTAttn Key page (`dst`).
+/* Pack `count` (`1..64`) raw post-RoPE K rows into a single 64-token NF2-IP Key page (`dst`).
  * `skip_prefix` (`0..count`): optional prefix tokens left zeroed in page 0.
  * Zero heap allocations (thread-safe for parallel multi-page packing).
  */
@@ -275,13 +322,29 @@ int lut_kv_pack_k_page64(const float * LUT_KV_RESTRICT k_rows,
                          lut_k_page64_t * LUT_KV_RESTRICT dst);
 
 /* Pack `count` (`1..64 - start_tok`) raw post-RoPE K rows into slots `[start_tok .. start_tok + count)`
- * of `dst`. Zero-initializes `dst` when `start_tok == 0`; preserves `[0 .. start_tok)` otherwise.
+ * of `dst` (NF2-IP). Zero-initializes `dst` when `start_tok == 0`; preserves `[0 .. start_tok)` otherwise.
  */
 int lut_kv_pack_k_page64_range(const float * LUT_KV_RESTRICT k_rows,
                                int start_tok,
                                int count,
                                const lut_kv_calib_t * LUT_KV_RESTRICT calib,
                                lut_k_page64_t * LUT_KV_RESTRICT dst);
+
+/* Pack `count` (`1..64`) raw post-RoPE K rows into a single 64-token NF1-IP 1-bit Key page (`dst`). */
+int lut_kv_pack_k_nf1_page64(const float * LUT_KV_RESTRICT k_rows,
+                             int count,
+                             int skip_prefix,
+                             const lut_kv_calib_t * LUT_KV_RESTRICT calib,
+                             lut_k_nf1_page64_t * LUT_KV_RESTRICT dst);
+
+/* Pack `count` (`1..64 - start_tok`) raw post-RoPE K rows into slots `[start_tok .. start_tok + count)`
+ * of `dst` (NF1-IP 1-bit). Zero-initializes `dst` when `start_tok == 0`; preserves `[0 .. start_tok)` otherwise.
+ */
+int lut_kv_pack_k_nf1_page64_range(const float * LUT_KV_RESTRICT k_rows,
+                                   int start_tok,
+                                   int count,
+                                   const lut_kv_calib_t * LUT_KV_RESTRICT calib,
+                                   lut_k_nf1_page64_t * LUT_KV_RESTRICT dst);
 
 /* Pack `count` (`1..64`) raw V rows into a single 64-token unrotated OCP MXFP4 Value page (`dst`). */
 int lut_kv_pack_v_page64(const float * LUT_KV_RESTRICT v_rows,
@@ -303,11 +366,24 @@ int lut_kv_pack_sink_k(const float * LUT_KV_RESTRICT k_rows,
                        int n_sink,
                        float * LUT_KV_RESTRICT k_sink_dst);
 
-/* Prepare a query row (`[128]`) into a reusable rotated 1024B INT8 double-LUT + raw scaled Q + `q_mu_log2`. */
+/* Prepare a query row (`[128]`) into a reusable rotated 1024B NF2 INT8 double-LUT + raw scaled Q + `q_mu_log2`. */
 void lut_kv_prepare_q(const lut_kv_calib_t * LUT_KV_RESTRICT calib,
                       const float * LUT_KV_RESTRICT q_row,
                       float scale,
                       lut_kv_prepared_q_t * LUT_KV_RESTRICT pq_out);
+
+/* Prepare a query row (`[128]`) into a reusable rotated 512B NF1 1-bit INT8 LUT + raw scaled Q + `q_mu_log2`. */
+void lut_kv_prepare_q_nf1(const lut_kv_calib_t * LUT_KV_RESTRICT calib,
+                          const float * LUT_KV_RESTRICT q_row,
+                          float scale,
+                          lut_kv_prepared_q_t * LUT_KV_RESTRICT pq_out);
+
+/* Prepare a query row (`[128]`) for `k_bits` (`1` = NF1, `2` = NF2). */
+void lut_kv_prepare_q_kbits(const lut_kv_calib_t * LUT_KV_RESTRICT calib,
+                            const float * LUT_KV_RESTRICT q_row,
+                            float scale,
+                            int k_bits,
+                            lut_kv_prepared_q_t * LUT_KV_RESTRICT pq_out);
 
 /* Initialize an empty partial accumulator (`row_max = -INFINITY`, `denominator = 0`, `acc = 0`). */
 void lut_kv_partial_init(lut_kv_partial_t * LUT_KV_RESTRICT part);
@@ -331,7 +407,7 @@ int lut_kv_attention_paged_range(const lut_k_page64_t * LUT_KV_RESTRICT k_pool,
                                  lut_kv_partial_t * LUT_KV_RESTRICT parts,
                                  lut_kv_profile_t * LUT_KV_RESTRICT prof);
 
-/* Accumulate full 64-token pages `[p_start, p_end)` indexed via `page_table` (identity if NULL)
+/* Accumulate full 64-token NF2-IP pages `[p_start, p_end)` indexed via `page_table` (identity if NULL)
  * into `parts[0..n_q-1]` for `n_q` prepared queries (`pq_arr[0..n_q-1]`).
  */
 int lut_kv_attention_paged_full_pages(const lut_k_page64_t * LUT_KV_RESTRICT k_pool,
@@ -346,6 +422,36 @@ int lut_kv_attention_paged_full_pages(const lut_k_page64_t * LUT_KV_RESTRICT k_p
                                       float tau_log2,
                                       lut_kv_partial_t * LUT_KV_RESTRICT parts,
                                       lut_kv_profile_t * LUT_KV_RESTRICT prof);
+
+/* Accumulate 64-token NF1-IP 1-bit K pages `[p_start, p_end)` indexed via `page_table` (identity if NULL)
+ * into `parts[0..n_q-1]` for `n_q` NF1-prepared queries (`pq_arr[0..n_q-1]`).
+ */
+int lut_kv_attention_paged_range_nf1(const lut_k_nf1_page64_t * LUT_KV_RESTRICT k_pool,
+                                     const lut_v_page64_t * LUT_KV_RESTRICT v_pool,
+                                     const int32_t * LUT_KV_RESTRICT page_table,
+                                     const float * LUT_KV_RESTRICT k_sink,
+                                     int k_sink_len,
+                                     const lut_kv_prepared_q_t * LUT_KV_RESTRICT pq_arr,
+                                     int n_q,
+                                     int p_start,
+                                     int p_end,
+                                     int total_tokens,
+                                     float tau_log2,
+                                     lut_kv_partial_t * LUT_KV_RESTRICT parts,
+                                     lut_kv_profile_t * LUT_KV_RESTRICT prof);
+
+int lut_kv_attention_paged_full_pages_nf1(const lut_k_nf1_page64_t * LUT_KV_RESTRICT k_pool,
+                                          const lut_v_page64_t * LUT_KV_RESTRICT v_pool,
+                                          const int32_t * LUT_KV_RESTRICT page_table,
+                                          const float * LUT_KV_RESTRICT k_sink,
+                                          int k_sink_len,
+                                          const lut_kv_prepared_q_t * LUT_KV_RESTRICT pq_arr,
+                                          int n_q,
+                                          int p_start,
+                                          int p_end,
+                                          float tau_log2,
+                                          lut_kv_partial_t * LUT_KV_RESTRICT parts,
+                                          lut_kv_profile_t * LUT_KV_RESTRICT prof);
 
 /* Accumulate an unsealed raw tail (`0..128` tokens) into `parts`:
  *   - `k_tail_raw`: `[tail_len, 128]` raw unrotated FP32/FP16-rounded K

@@ -125,9 +125,10 @@ def build_realistic_layer_kv(
     return q.to(dtype).contiguous(), k.to(dtype).contiguous(), v.to(dtype).contiguous()
 
 
-def choose_cold_layers(kv_head_num: int, kv_len: int, target_bytes: int = 160 * 1024 * 1024):
+def choose_cold_layers(kv_head_num: int, kv_len: int, target_bytes: int = 160 * 1024 * 1024, k_bits: int = 2):
     """Choose enough layers so total compressed KV pool exceeds 2x dual-socket L3 (72 MiB)."""
-    per_layer = kv_head_num * (kv_len // 64) * (2560 + 4352)
+    k_page_bytes = 1536 if k_bits == 1 else 2560
+    per_layer = kv_head_num * (kv_len // 64) * (k_page_bytes + 4352)
     n = max(2, (target_bytes + per_layer - 1) // per_layer)
     return min(n, 64)
 
@@ -143,13 +144,16 @@ def bench_decode_case(
     use_async: bool,
     warmup: int = 20,
     iters: int = 120,
+    k_bits: int = 2,
 ):
     td = torch.bfloat16
     kt_dt = kt_kernel_ext.lut_kv.LUTKVDtype.BF16
     max_pages = (kv_len + 127) // 128
     scale = 1.0 / math.sqrt(128.0)
 
-    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(layer_num, q_head_num, kv_head_num, max_pages, blasst_a, enable_split_kv, cpuinfer.backend_)
+    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(
+        layer_num, q_head_num, kv_head_num, max_pages, blasst_a, enable_split_kv, cpuinfer.backend_, 128, k_bits
+    )
     op = kt_kernel_ext.lut_kv.TP_LUT_KV(cfg)
     page_table = torch.arange(max_pages, dtype=torch.int32).contiguous()
 
@@ -198,13 +202,16 @@ def bench_prefill_case(
     use_async: bool = False,
     warmup: int = 3,
     iters: int = 12,
+    k_bits: int = 2,
 ):
     td = torch.bfloat16
     kt_dt = kt_kernel_ext.lut_kv.LUTKVDtype.BF16
     max_pages = (kv_len + 127) // 128
     scale = 1.0 / math.sqrt(128.0)
 
-    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(layer_num, q_head_num, kv_head_num, max_pages, blasst_a, 1, cpuinfer.backend_)
+    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(
+        layer_num, q_head_num, kv_head_num, max_pages, blasst_a, 1, cpuinfer.backend_, 128, k_bits
+    )
     op = kt_kernel_ext.lut_kv.TP_LUT_KV(cfg)
     page_table = torch.arange(max_pages, dtype=torch.int32).contiguous()
 
@@ -239,11 +246,15 @@ def bench_prefill_case(
     return {"median_ms": med_ms, "q_tok_per_s": tok_s}
 
 
-def bench_pack_case(cpuinfer, q_head_num: int, kv_head_num: int, kv_len: int, warmup: int = 3, iters: int = 15):
+def bench_pack_case(
+    cpuinfer, q_head_num: int, kv_head_num: int, kv_len: int, warmup: int = 3, iters: int = 15, k_bits: int = 2
+):
     td = torch.bfloat16
     kt_dt = kt_kernel_ext.lut_kv.LUTKVDtype.BF16
     max_pages = (kv_len + 127) // 128 + 1
-    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, max_pages, 0.0, 1, cpuinfer.backend_)
+    cfg = kt_kernel_ext.lut_kv.LUTKVConfig(
+        1, q_head_num, kv_head_num, max_pages, 0.0, 1, cpuinfer.backend_, 128, k_bits
+    )
     op = kt_kernel_ext.lut_kv.TP_LUT_KV(cfg)
     page_table = torch.arange(max_pages, dtype=torch.int32).contiguous()
     _, k, v = build_realistic_layer_kv(kv_len, q_head_num, kv_head_num, 1, td, seed=789)
@@ -286,13 +297,17 @@ def bench_pack_case(cpuinfer, q_head_num: int, kv_head_num: int, kv_len: int, wa
     }
 
 
-def bench_lut_kv(threads, scaling, json_out):
+def bench_lut_kv(threads, scaling, json_out, k_bits: int = 2):
     torch.set_num_threads(1)
+    k_cache_name = "NF1-IP (1.500 bpw)" if k_bits == 1 else "NF2-IP (2.500 bpw)"
+    kv_bpw_val = 2.875 if k_bits == 1 else 3.375
     results = {
         "threads": threads,
         "dtype": "BF16",
-        "k_cache": "INT2",
+        "k_bits": k_bits,
+        "k_cache": "NF1-IP" if k_bits == 1 else "NF2-IP",
         "v_cache": "MXFP4",
+        "steady_state_kv_bpw": kv_bpw_val,
         "decode": [],
         "prefill": [],
         "pack": [],
@@ -302,7 +317,7 @@ def bench_lut_kv(threads, scaling, json_out):
 
     print("=" * 98)
     print(f"KT-Kernel LUT-KV Attention Benchmark | Threads={threads} | CPU | "
-          "Q/output=BF16 | K_cache=INT2 | V_cache=MXFP4")
+          f"Q/output=BF16 | K_cache={k_cache_name} | V_cache=MXFP4 (4.250 bpw) | KV={kv_bpw_val:.3f} bpw")
     print("=" * 98)
 
     cpuinfer = kt_kernel_ext.CPUInfer(make_pool_config(threads))
@@ -322,15 +337,15 @@ def bench_lut_kv(threads, scaling, json_out):
         ("Llama-70B", 64, 8, 16384),
     ]
     for model_name, hq, hk, l_kv in decode_configs:
-        cold_layers = choose_cold_layers(hk, l_kv)
+        cold_layers = choose_cold_layers(hk, l_kv, k_bits=k_bits)
         for mode_name, ba in [("Exact", 0.0), ("BLASST", 1.0)]:
             for split_flag in (0, 1):
                 for call_name, use_async in [("sync", False), ("async", True)]:
                     # Only test async with split=1 to keep runtime tight while still measuring submit overhead
                     if use_async and split_flag == 0:
                         continue
-                    w = bench_decode_case(cpuinfer, hq, hk, l_kv, 1, ba, split_flag, use_async)
-                    c = bench_decode_case(cpuinfer, hq, hk, l_kv, cold_layers, ba, split_flag, use_async)
+                    w = bench_decode_case(cpuinfer, hq, hk, l_kv, 1, ba, split_flag, use_async, k_bits=k_bits)
+                    c = bench_decode_case(cpuinfer, hq, hk, l_kv, cold_layers, ba, split_flag, use_async, k_bits=k_bits)
                     print(
                         f"{model_name:<12} {l_kv:>5} {mode_name:<7} {split_flag:>5} {call_name:<7} | "
                         f"{w['median_us']:>10.1f} {c['median_us']:>10.1f} {c['eff_bw_gbs']:>8.1f} GB/s"
@@ -356,11 +371,11 @@ def bench_lut_kv(threads, scaling, json_out):
     print("\n[2] Chunked Prefill: history forward only (Llama-3.1-8B, L_hist=16384, q_len=64)")
     print(f"{'Mode':<8} {'Call':<7} | {'Warm (ms)':>10} {'Cold (ms)':>10} {'Cold Q-tok/s':>13}")
     print("-" * 58)
-    cold_layers_16k = choose_cold_layers(8, 16384)
+    cold_layers_16k = choose_cold_layers(8, 16384, k_bits=k_bits)
     for mode_name, ba in [("Exact", 0.0), ("BLASST", 1.0)]:
         for call_name, use_async in [("sync", False), ("async", True)]:
-            w = bench_prefill_case(cpuinfer, 32, 8, 16384, 64, 1, ba, use_async)
-            c = bench_prefill_case(cpuinfer, 32, 8, 16384, 64, cold_layers_16k, ba, use_async)
+            w = bench_prefill_case(cpuinfer, 32, 8, 16384, 64, 1, ba, use_async, k_bits=k_bits)
+            c = bench_prefill_case(cpuinfer, 32, 8, 16384, 64, cold_layers_16k, ba, use_async, k_bits=k_bits)
             print(
                 f"{mode_name:<8} {call_name:<7} | {w['median_ms']:>10.2f} {c['median_ms']:>10.2f} {c['q_tok_per_s']:>13.0f}"
             )
@@ -379,7 +394,7 @@ def bench_lut_kv(threads, scaling, json_out):
     print(f"{'L_kv':>6} {'Dtype':<6} | {'Bulk (ms)':>10} {'Throughput':>13} {'1-tok (us)':>11} {'Seal-64 (us)':>13}")
     print("-" * 68)
     for l_kv in (4096, 16384):
-        p = bench_pack_case(cpuinfer, 32, 8, l_kv)
+        p = bench_pack_case(cpuinfer, 32, 8, l_kv, k_bits=k_bits)
         print(
             f"{l_kv:>6} {'BF16':<6} | {p['bulk_median_ms']:>10.2f} {p['bulk_ktok_per_s']:>9.1f} ktok/s "
             f"{p['decode_nonseal_us']:>11.1f} {p['decode_seal64_us']:>13.1f}"
@@ -399,12 +414,12 @@ def bench_lut_kv(threads, scaling, json_out):
         thread_list = [t for t in (1, 4, 8, 12, 16, 24) if t <= threads]
         for t in thread_list:
             ci_t = kt_kernel_ext.CPUInfer(make_pool_config(t))
-            w_ex = bench_decode_case(ci_t, 32, 8, 16384, 1, 0.0, 1, False, warmup=10, iters=60)
-            c_ex = bench_decode_case(ci_t, 32, 8, 16384, cold_layers_16k, 0.0, 1, False, warmup=10, iters=60)
-            w_bl = bench_decode_case(ci_t, 32, 8, 16384, 1, 1.0, 1, False, warmup=10, iters=60)
-            c_bl = bench_decode_case(ci_t, 32, 8, 16384, cold_layers_16k, 1.0, 1, False, warmup=10, iters=60)
-            p_ex = bench_prefill_case(ci_t, 32, 8, 16384, 64, 1, 0.0, False, warmup=2, iters=6)
-            p_bl = bench_prefill_case(ci_t, 32, 8, 16384, 64, 1, 1.0, False, warmup=2, iters=6)
+            w_ex = bench_decode_case(ci_t, 32, 8, 16384, 1, 0.0, 1, False, warmup=10, iters=60, k_bits=k_bits)
+            c_ex = bench_decode_case(ci_t, 32, 8, 16384, cold_layers_16k, 0.0, 1, False, warmup=10, iters=60, k_bits=k_bits)
+            w_bl = bench_decode_case(ci_t, 32, 8, 16384, 1, 1.0, 1, False, warmup=10, iters=60, k_bits=k_bits)
+            c_bl = bench_decode_case(ci_t, 32, 8, 16384, cold_layers_16k, 1.0, 1, False, warmup=10, iters=60, k_bits=k_bits)
+            p_ex = bench_prefill_case(ci_t, 32, 8, 16384, 64, 1, 0.0, False, warmup=2, iters=6, k_bits=k_bits)
+            p_bl = bench_prefill_case(ci_t, 32, 8, 16384, 64, 1, 1.0, False, warmup=2, iters=6, k_bits=k_bits)
             print(
                 f"{t:>3} | {w_ex['median_us']:>12.1f} {c_ex['median_us']:>12.1f} "
                 f"{w_bl['median_us']:>12.1f} {c_bl['median_us']:>12.1f} | "
@@ -431,10 +446,24 @@ def bench_lut_kv(threads, scaling, json_out):
 
 
 # Formats here are cache formats supported by a concrete attention implementation.
+# `exact` / `blasst` run 2-bit K (`NF2-IP`, 3.375 bpw); `nf1-exact` / `nf1-blasst` run 1-bit K (`NF1-IP`, 2.875 bpw).
 FORMATS = {
     "torch-sdpa": ("fp16", "bf16", "fp32"),
     "kvcache": ("fp16", "q4_0", "q8_0"),
-    "lut-kv": ("exact", "blasst"),
+    "lut-kv": ("exact", "blasst", "nf1-exact", "nf1-blasst"),
+}
+
+FORMAT_STEADY_BPW = {
+    ("torch-sdpa", "fp16"): 16.000,
+    ("torch-sdpa", "bf16"): 16.000,
+    ("torch-sdpa", "fp32"): 32.000,
+    ("kvcache", "fp16"): 16.000,
+    ("kvcache", "q8_0"): 8.500,
+    ("kvcache", "q4_0"): 4.500,
+    ("lut-kv", "exact"): 3.375,
+    ("lut-kv", "blasst"): 3.375,
+    ("lut-kv", "nf1-exact"): 2.875,
+    ("lut-kv", "nf1-blasst"): 2.875,
 }
 
 
@@ -462,8 +491,9 @@ def prepare_decode(backend, fmt, q, k, v, cpuinfer, threads):
     if backend == "lut-kv":
         ext = kt_kernel_ext.lut_kv
         pages = (length + 127) // 128
-        alpha = 0.0 if fmt == "exact" else 1.0
-        config = ext.LUTKVConfig(1, q_heads, kv_heads, pages, alpha, 1, cpuinfer.backend_)
+        k_bits = 1 if fmt.startswith("nf1-") else 2
+        alpha = 1.0 if fmt.endswith("blasst") else 0.0
+        config = ext.LUTKVConfig(1, q_heads, kv_heads, pages, alpha, 1, cpuinfer.backend_, 128, k_bits)
         cache = ext.TP_LUT_KV(config)
         dtype = ext.LUTKVDtype.FP16 if q.dtype == torch.float16 else ext.LUTKVDtype.BF16
         table = torch.arange(pages, dtype=torch.int32)
@@ -517,7 +547,7 @@ def compare_decode(backends, lengths, threads, warmup, iterations, json_out, io_
     print(f"CPU decode | batch=1 | Q/KV heads=32/8 | dim=128 | threads={threads} | "
           f"single layer | warmup={warmup}, iterations={iterations} | median wall time | "
           f"KT_WORKER_SPIN_US={os.environ['KT_WORKER_SPIN_US']}")
-    print(f"{'L':>6}  {'backend':<11} {'format':<7} {'us':>10} {'cosine':>9} {'rel-L2':>9}")
+    print(f"{'L':>6}  {'backend':<11} {'format':<11} {'bpw':>6} {'us':>10} {'cosine':>9} {'rel-L2':>9}")
     rows = []
     for length in lengths:
         q, k, v = build_realistic_layer_kv(length, 32, 8, 1, torch.bfloat16, seed=123)
@@ -547,9 +577,10 @@ def compare_decode(backends, lengths, threads, warmup, iterations, json_out, io_
                 if not math.isfinite(rel_l2) or actual.norm().item() == 0:
                     raise RuntimeError(f"Invalid {backend}/{fmt} output at length {length}")
                 latency = median(samples)
-                rows.append(dict(backend=backend, format=fmt, kv_len=length, median_us=latency,
+                bpw = FORMAT_STEADY_BPW[(backend, fmt)]
+                rows.append(dict(backend=backend, format=fmt, bpw=bpw, kv_len=length, median_us=latency,
                                  cosine=cosine, rel_l2=rel_l2))
-                print(f"{length:6}  {backend:<11} {fmt:<7} {latency:10.2f} {cosine:9.6f} {rel_l2:9.5f}")
+                print(f"{length:6}  {backend:<11} {fmt:<11} {bpw:6.3f} {latency:10.2f} {cosine:9.6f} {rel_l2:9.5f}")
                 del run
         del pool
     if json_out:
@@ -563,7 +594,9 @@ def compare_decode(backends, lengths, threads, warmup, iterations, json_out, io_
 
 
 @torch.inference_mode()
-def bench_wrapper_prefill(lengths, history, threads, dtype, device, alpha, warmup, iterations, json_out):
+def bench_wrapper_prefill(
+    lengths, history, threads, dtype, device, alpha, warmup, iterations, json_out, k_bits: int = 2
+):
     from lut_kv import KTLutKVCache
 
     os.environ.setdefault("KT_WORKER_SPIN_US", "0")
@@ -572,11 +605,11 @@ def bench_wrapper_prefill(lengths, history, threads, dtype, device, alpha, warmu
     hq, hk, d = 32, 8, 128
     scale = 1 / math.sqrt(d)
     rows = []
-    print(f"LUT-KV wrapper prefill | device={device} | Q/KV heads={hq}/{hk} | {dtype} | "
+    print(f"LUT-KV wrapper prefill | k_bits={k_bits} | device={device} | Q/KV heads={hq}/{hk} | {dtype} | "
           f"KT workers={threads} | history={history} | a={alpha} | single layer")
     for length in lengths:
         q, k, v = build_realistic_layer_kv(history + length, hq, hk, length, dtype, seed=123)
-        cache = KTLutKVCache(1, hq, hk, max_seq_len=history + length, blasst_a=alpha, cpuinfer=pool)
+        cache = KTLutKVCache(1, hq, hk, max_seq_len=history + length, blasst_a=alpha, cpuinfer=pool, k_bits=k_bits)
         # Fixed calibration for every sample, independent of the future prompt.
         _, k_cal, _ = build_realistic_layer_kv(256, hq, hk, 64, dtype, seed=456)
         cache.calibrate_layer(0, k_cal)
@@ -628,7 +661,8 @@ def bench_wrapper_prefill(lengths, history, threads, dtype, device, alpha, warmu
         path = Path(json_out)
         path.parent.mkdir(parents=True, exist_ok=True)
         metadata = dict(
-            phase="prefill", backend="lut-kv", threads=threads, device=device, io_dtype=str(dtype),
+            phase="prefill", backend="lut-kv", k_bits=k_bits, steady_state_kv_bpw=(2.875 if k_bits == 1 else 3.375),
+            threads=threads, device=device, io_dtype=str(dtype),
             blasst_a=alpha, seed=123, calibration_seed=456, warmup=warmup, iterations=iterations,
             q_heads=hq, kv_heads=hk, head_dim=d, cpu_affinity=_available_cpus(),
             torch_version=str(torch.__version__),
@@ -657,6 +691,8 @@ def main(argv=None):
     parser.add_argument("--history-length", type=int, default=0, help="Prepared history length for wrapper prefill")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Compute device for wrapper prefill")
     parser.add_argument("--blasst-a", type=float, default=0.0, help="LUT history pruning threshold for wrapper prefill")
+    parser.add_argument("--k-bits", type=int, choices=(1, 2), default=None,
+                        help="LUT-KV K-cache bitwidth: 1 (NF1-IP, 2.875 bpw) or 2 (NF2-IP, 3.375 bpw)")
     args = parser.parse_args(argv)
     if (args.threads is not None and args.threads < 1) or (args.lengths and min(args.lengths) < 1):
         parser.error("threads and lengths must be positive")
@@ -676,16 +712,23 @@ def main(argv=None):
         bench_wrapper_prefill(args.lengths or [128, 512, 1024], args.history_length, args.threads or 1,
                               torch.bfloat16 if args.io_dtype == "bf16" else torch.float16, args.device,
                               args.blasst_a, 1 if args.warmup is None else args.warmup,
-                              5 if args.iterations is None else args.iterations, args.json_out)
+                              5 if args.iterations is None else args.iterations, args.json_out,
+                              k_bits=(2 if args.k_bits is None else args.k_bits))
         return
     if args.device != "cpu" or args.history_length != 0 or args.blasst_a != 0:
         parser.error("--device cuda, --history-length and --blasst-a apply to wrapper prefill")
     if args.backend == "lut-kv" and args.lengths is None and args.iterations is None and args.warmup is None and args.io_dtype is None:
         default_cap = 6 if sys.platform == "darwin" else 24
-        bench_lut_kv(args.threads or min(default_cap, len(_available_cpus())), args.scaling, args.json_out)
+        t_val = args.threads or min(default_cap, len(_available_cpus()))
+        if args.k_bits is None:
+            bench_lut_kv(t_val, args.scaling, args.json_out)
+        else:
+            bench_lut_kv(t_val, args.scaling, args.json_out, k_bits=args.k_bits)
         return
     if args.scaling:
         parser.error("--scaling applies to the standalone LUT-KV sweep")
+    if args.k_bits is not None and args.backend not in ("lut-kv", "all"):
+        parser.error("--k-bits applies to lut-kv")
     iterations = 30 if args.iterations is None else args.iterations
     warmup = 5 if args.warmup is None else args.warmup
     if iterations < 1 or warmup < 0:
@@ -693,9 +736,18 @@ def main(argv=None):
     if args.backend == "all":
         if args.dtype is not None:
             parser.error("--backend all measures every listed format; select a backend to filter --dtype")
-        backends = FORMATS
+        backends = dict(FORMATS)
+        if args.k_bits == 1:
+            backends["lut-kv"] = ("nf1-exact", "nf1-blasst")
+        elif args.k_bits == 2:
+            backends["lut-kv"] = ("exact", "blasst")
     elif args.backend == "lut-kv":
-        backends = {"lut-kv": FORMATS["lut-kv"]}
+        if args.k_bits == 1:
+            backends = {"lut-kv": ("nf1-exact", "nf1-blasst")}
+        elif args.k_bits == 2:
+            backends = {"lut-kv": ("exact", "blasst")}
+        else:
+            backends = {"lut-kv": FORMATS["lut-kv"]}
     else:
         fmt = (args.dtype or "fp16").lower()
         if fmt not in FORMATS[args.backend]:

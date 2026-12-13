@@ -32,6 +32,9 @@ class TP_LUT_KV {
     if (config.q_head_num % config.kv_head_num != 0) {
       throw std::invalid_argument("TP_LUT_KV: q_head_num must be divisible by kv_head_num");
     }
+    if (config.k_bits != LUT_KV_K_BITS_NF1 && config.k_bits != LUT_KV_K_BITS_NF2) {
+      throw std::invalid_argument("TP_LUT_KV: k_bits must be 1 (NF1-IP) or 2 (NF2-IP)");
+    }
 
     tp_count = config.pool->config.subpool_count;
     if (tp_count <= 0) {
@@ -54,6 +57,7 @@ class TP_LUT_KV {
 
   const LUTKVConfig& get_config() const { return config; }
   int get_tp_count() const { return tp_count; }
+  int get_k_bits() const { return config.k_bits; }
   bool has_avx512() const { return lut_kv_has_avx512() != 0; }
   bool has_neon_dotprod() const { return lut_kv_has_neon_dotprod() != 0; }
 
@@ -91,8 +95,11 @@ class TP_LUT_KV {
 
   size_t active_kv_bytes(int kv_len) const {
     if (kv_len <= 0) return 0;
-    // All cached tokens are quantized: INT2-K (40 B/tok) + MXFP4-V (68 B/tok) = 108 B/tok per KV head (3.375 bpw).
-    return (size_t)config.kv_head_num * (size_t)kv_len * 108u;
+    // Steady-state quantized bytes per token per KV head:
+    //   k_bits == 1 (NF1-IP): 24 B/tok K (1.500 bpw) + 68 B/tok MXFP4-V (4.250 bpw) =  92 B/tok (2.875 bpw)
+    //   k_bits == 2 (NF2-IP): 40 B/tok K (2.500 bpw) + 68 B/tok MXFP4-V (4.250 bpw) = 108 B/tok (3.375 bpw)
+    const size_t bytes_per_tok = (config.k_bits == LUT_KV_K_BITS_NF1) ? 92u : 108u;
+    return (size_t)config.kv_head_num * (size_t)kv_len * bytes_per_tok;
   }
 
   double kv_bpw(int kv_len) const {

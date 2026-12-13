@@ -338,8 +338,15 @@ class LUT_KV_TP {
 
     const size_t total_heads = (size_t)config.layer_num * (size_t)local_kv_head_num;
     const size_t total_subpages = total_heads * (size_t)max_subpages;
+    const bool is_nf1 = (config.k_bits == LUT_KV_K_BITS_NF1);
+    const size_t k_subpage_bytes = is_nf1 ? sizeof(lut_k_nf1_page64_t) : sizeof(lut_k_page64_t);
 
-    k_pool = static_cast<lut_k_page64_t*>(kt_lut_kv::alloc_aligned64(total_subpages * sizeof(lut_k_page64_t)));
+    if (is_nf1) {
+      k_nf1_pool =
+          static_cast<lut_k_nf1_page64_t*>(kt_lut_kv::alloc_aligned64(total_subpages * sizeof(lut_k_nf1_page64_t)));
+    } else {
+      k_pool = static_cast<lut_k_page64_t*>(kt_lut_kv::alloc_aligned64(total_subpages * sizeof(lut_k_page64_t)));
+    }
     v_pool = static_cast<lut_v_page64_t*>(kt_lut_kv::alloc_aligned64(total_subpages * sizeof(lut_v_page64_t)));
 
     pq_decode = static_cast<lut_kv_prepared_q_t*>(
@@ -360,11 +367,12 @@ class LUT_KV_TP {
       lut_kv_calib_init_identity(&calibs[i]);
     }
 
-    allocated_bytes_ = total_subpages * (sizeof(lut_k_page64_t) + sizeof(lut_v_page64_t));
+    allocated_bytes_ = total_subpages * (k_subpage_bytes + sizeof(lut_v_page64_t));
   }
 
   ~LUT_KV_TP() {
     kt_lut_kv::free_aligned64(k_pool);
+    kt_lut_kv::free_aligned64(k_nf1_pool);
     kt_lut_kv::free_aligned64(v_pool);
     kt_lut_kv::free_aligned64(pq_decode);
     kt_lut_kv::free_aligned64(split_parts);
@@ -503,7 +511,7 @@ class LUT_KV_TP {
 
       alignas(64) float page_buf[LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD];
       kt_lut_kv::gather_head_rows_to_f32(k_in, config.kv_head_num, global_hk, in_off, cnt, dtype, page_buf);
-      lut_kv_pack_k_page64_range(page_buf, start_tok, cnt, cp, k_page_ptr(h_idx, phys_sp));
+      pack_k_subpage_range(h_idx, phys_sp, page_buf, start_tok, cnt, cp);
 
       kt_lut_kv::gather_head_rows_to_f32(v_in, config.kv_head_num, global_hk, in_off, cnt, dtype, page_buf);
       lut_kv_pack_v_page64_range(page_buf, start_tok, cnt, 0, v_page_ptr(h_idx, phys_sp));
@@ -557,9 +565,38 @@ class LUT_KV_TP {
   const lut_kv_calib_t* calib_ptr(size_t h_idx) const { return has_calib[h_idx] ? &calibs[h_idx] : nullptr; }
 
   lut_k_page64_t* k_page_base(size_t h_idx) const { return k_pool + h_idx * (size_t)max_subpages; }
+  lut_k_nf1_page64_t* k_nf1_page_base(size_t h_idx) const { return k_nf1_pool + h_idx * (size_t)max_subpages; }
   lut_v_page64_t* v_page_base(size_t h_idx) const { return v_pool + h_idx * (size_t)max_subpages; }
   lut_k_page64_t* k_page_ptr(size_t h_idx, int phys_sp) const { return k_page_base(h_idx) + (size_t)phys_sp; }
+  lut_k_nf1_page64_t* k_nf1_page_ptr(size_t h_idx, int phys_sp) const {
+    return k_nf1_page_base(h_idx) + (size_t)phys_sp;
+  }
   lut_v_page64_t* v_page_ptr(size_t h_idx, int phys_sp) const { return v_page_base(h_idx) + (size_t)phys_sp; }
+
+  void pack_k_subpage_range(size_t h_idx, int phys_sp, const float* page_buf, int start_tok, int cnt,
+                            const lut_kv_calib_t* cp) {
+    if (config.k_bits == LUT_KV_K_BITS_NF1) {
+      lut_kv_pack_k_nf1_page64_range(page_buf, start_tok, cnt, cp, k_nf1_page_ptr(h_idx, phys_sp));
+    } else {
+      lut_kv_pack_k_page64_range(page_buf, start_tok, cnt, cp, k_page_ptr(h_idx, phys_sp));
+    }
+  }
+
+  void prepare_q_head(const lut_kv_calib_t* cp, const float* q_ptr, float scale, lut_kv_prepared_q_t* pq) const {
+    lut_kv_prepare_q_kbits(cp, q_ptr, scale, config.k_bits, pq);
+  }
+
+  void attend_paged_range(size_t h_idx, const int32_t* sp_table, const lut_kv_prepared_q_t* pq_arr, int n_q,
+                          int p_start, int p_end, int kv_len, float tau_log2, lut_kv_partial_t* parts,
+                          lut_kv_profile_t* prof_ptr) const {
+    if (config.k_bits == LUT_KV_K_BITS_NF1) {
+      lut_kv_attention_paged_range_nf1(k_nf1_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, pq_arr, n_q,
+                                       p_start, p_end, kv_len, tau_log2, parts, prof_ptr);
+    } else {
+      lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, pq_arr, n_q, p_start,
+                                   p_end, kv_len, tau_log2, parts, prof_ptr);
+    }
+  }
 
   int resolve_phys_page(const int32_t* page_table, int logical_p) const {
     int phys_p = page_table ? page_table[logical_p] : logical_p;
@@ -715,7 +752,7 @@ class LUT_KV_TP {
             kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
             q_ptr = q_f32;
           }
-          lut_kv_prepare_q(cp, q_ptr, scale, &pq_base[g]);
+          prepare_q_head(cp, q_ptr, scale, &pq_base[g]);
           lut_kv_partial_init(&parts[g]);
           lse_shifts[g] = (attn_lse != nullptr) ? q_mu_lse_shift(cp, q_ptr, scale) : 0.0f;
         }
@@ -723,8 +760,7 @@ class LUT_KV_TP {
         if (n_subpages > 0) {
           lut_kv_profile_t local_prof{};
           lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
-          lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, pq_base, q_group,
-                                       0, n_subpages, kv_len, tau_log2, parts, prof_ptr);
+          attend_paged_range(h_idx, sp_table, pq_base, q_group, 0, n_subpages, kv_len, tau_log2, parts, prof_ptr);
           if (prof_ptr) record_profile(local_prof);
         }
 
@@ -771,7 +807,7 @@ class LUT_KV_TP {
           kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
           q_ptr = q_f32;
         }
-        lut_kv_prepare_q(calib_ptr(h_idx), q_ptr, scale, &pq_decode[lhq]);
+        prepare_q_head(calib_ptr(h_idx), q_ptr, scale, &pq_decode[lhq]);
       }
 
       subpool->do_work_stealing_job(
@@ -793,9 +829,8 @@ class LUT_KV_TP {
             if (p_end > p_start) {
               lut_kv_profile_t local_prof{};
               lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
-              lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0,
-                                           &pq_decode[lhq0], q_group, p_start, p_end, kv_len, tau_log2, local_parts,
-                                           prof_ptr);
+              attend_paged_range(h_idx, sp_table, &pq_decode[lhq0], q_group, p_start, p_end, kv_len, tau_log2,
+                                 local_parts, prof_ptr);
               if (prof_ptr) record_profile(local_prof);
             }
             for (int g = 0; g < q_group; ++g) {
@@ -829,19 +864,17 @@ class LUT_KV_TP {
             kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
             q_ptr = q_f32;
           }
-          lut_kv_prepare_q(cp, q_ptr, scale, &pq_decode[lhq]);
+          prepare_q_head(cp, q_ptr, scale, &pq_decode[lhq]);
           lut_kv_partial_init(&local_parts[g]);
         }
 
         lut_kv_profile_t local_prof{};
         lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
-        lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, &pq_decode[lhq0],
-                                     q_group, 0, 1, kv_len, tau_log2, local_parts, prof_ptr);
+        attend_paged_range(h_idx, sp_table, &pq_decode[lhq0], q_group, 0, 1, kv_len, tau_log2, local_parts, prof_ptr);
         if (n_subpages >= 2) {
           lut_kv_profile_t local_prof2{};
-          lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, &pq_decode[lhq0],
-                                       q_group, n_subpages - 1, n_subpages, kv_len, tau_log2, local_parts,
-                                       profile_enabled ? &local_prof2 : nullptr);
+          attend_paged_range(h_idx, sp_table, &pq_decode[lhq0], q_group, n_subpages - 1, n_subpages, kv_len, tau_log2,
+                             local_parts, profile_enabled ? &local_prof2 : nullptr);
           if (prof_ptr) {
             local_prof.pages_total += local_prof2.pages_total;
             local_prof.pages_skipped += local_prof2.pages_skipped;
@@ -896,9 +929,8 @@ class LUT_KV_TP {
             if (p_end > p_start) {
               lut_kv_profile_t local_prof{};
               lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
-              lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0,
-                                           &pq_decode[lhq0], q_group, p_start, p_end, kv_len, tau_log2, local_parts,
-                                           prof_ptr);
+              attend_paged_range(h_idx, sp_table, &pq_decode[lhq0], q_group, p_start, p_end, kv_len, tau_log2,
+                                 local_parts, prof_ptr);
               if (prof_ptr) record_profile(local_prof);
             }
             for (int g = 0; g < q_group; ++g) {
@@ -1008,7 +1040,7 @@ class LUT_KV_TP {
             kt_lut_kv::load_row128_to_f32(q_in, row, dtype, q_f32);
             q_ptr = q_f32;
           }
-          lut_kv_prepare_q(cp, q_ptr, scale, &pq_arr[idx]);
+          prepare_q_head(cp, q_ptr, scale, &pq_arr[idx]);
           lut_kv_partial_init(&parts[idx]);
           lse_shifts[idx] = (attn_lse != nullptr) ? q_mu_lse_shift(cp, q_ptr, scale) : 0.0f;
         }
@@ -1017,8 +1049,7 @@ class LUT_KV_TP {
       if (n_subpages > 0) {
         lut_kv_profile_t local_prof{};
         lut_kv_profile_t* prof_ptr = profile_enabled ? &local_prof : nullptr;
-        lut_kv_attention_paged_range(k_page_base(h_idx), v_page_base(h_idx), sp_table, nullptr, 0, pq_arr, n_bundle, 0,
-                                     n_subpages, kv_len, tau_log2, parts, prof_ptr);
+        attend_paged_range(h_idx, sp_table, pq_arr, n_bundle, 0, n_subpages, kv_len, tau_log2, parts, prof_ptr);
         if (prof_ptr) record_profile(local_prof);
       }
 
@@ -1071,6 +1102,7 @@ class LUT_KV_TP {
   size_t allocated_bytes_ = 0;
 
   lut_k_page64_t* k_pool = nullptr;
+  lut_k_nf1_page64_t* k_nf1_pool = nullptr;
   lut_v_page64_t* v_pool = nullptr;
 
   lut_kv_prepared_q_t* pq_decode = nullptr;

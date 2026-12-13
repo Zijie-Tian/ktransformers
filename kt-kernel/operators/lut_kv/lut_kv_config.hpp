@@ -24,12 +24,14 @@ struct LUTKVConfig {
   float blasst_a = LUT_KV_BLASST_DISABLED;
   int enable_split_kv = 1;  // Adaptive Page-0 Seeded Split-KV when local_hq doesn't divide subpool threads
   WorkerPool* pool = nullptr;
+  int k_bits = LUT_KV_DEFAULT_K_BITS;  // 2 = NF2-IP (2.50 bpw K, 3.375 bpw KV); 1 = NF1-IP (1.50 bpw K, 2.875 bpw KV)
 
   LUTKVConfig() = default;
   LUTKVConfig(int layer_num_, int q_head_num_, int kv_head_num_, int max_pages_,
               float blasst_a_ = LUT_KV_BLASST_DISABLED,
               int enable_split_kv_ = 1, WorkerPool* pool_ = nullptr,
-              int page_size_ = kLUTKVDefaultPageSize)
+              int page_size_ = kLUTKVDefaultPageSize,
+              int k_bits_ = LUT_KV_DEFAULT_K_BITS)
       : layer_num(layer_num_),
         q_head_num(q_head_num_),
         kv_head_num(kv_head_num_),
@@ -38,7 +40,8 @@ struct LUTKVConfig {
         max_pages(max_pages_),
         blasst_a(blasst_a_),
         enable_split_kv(enable_split_kv_),
-        pool(pool_) {}
+        pool(pool_),
+        k_bits(k_bits_) {}
 };
 
 #endif  // CPUINFER_OPERATOR_LUT_KV_CONFIG_HPP

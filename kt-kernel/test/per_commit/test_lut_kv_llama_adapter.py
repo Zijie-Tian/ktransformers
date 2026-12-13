@@ -162,9 +162,12 @@ def _build_mini_llama(device: str, dtype: torch.dtype):
     return model
 
 
-def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
+def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci, k_bits: int = 2):
     model = _build_mini_llama(device, dtype)
     torch.manual_seed(99)
+    min_short_cos = 0.96 if k_bits == 2 else 0.85
+    min_dec_cos = 0.95 if k_bits == 2 else 0.85
+    expected_bpw = 3.375 if k_bits == 2 else 2.875
 
     # 0. Short-sequence Chunked Prefill (`[0..24) + [24..48)`) + Decode check under all-quantized LUTAttn!
     prompt_short = torch.randint(10, 1000, (1, 48), device=device)
@@ -177,7 +180,13 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
 
     kt_lut_kv.enable_kt_lut_kv_attention(model)
     cache_exact = kt_lut_kv.KTLutKVCache.from_model_config(
-        model.config, max_seq_len=512, blasst_a=0.0, enable_split_kv=1, cpuinfer=ci, auto_calibrate_on_prefill=True
+        model.config,
+        max_seq_len=512,
+        blasst_a=0.0,
+        enable_split_kv=1,
+        cpuinfer=ci,
+        auto_calibrate_on_prefill=True,
+        k_bits=k_bits,
     )
     with torch.inference_mode():
         # Chunked prefill [0..24) + [24..48) (tests LSE merge over partial quantized subpage!) + decode step
@@ -197,9 +206,12 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
             r_dec.logits.float().cpu().reshape(1, -1),
         ).item()
     )
-    print(f"[mini_llama short-48 {device} {str(dtype).split('.')[-1]}] chunk_lse_cos={exact_pre_cos:.6f}, dec_cos={exact_dec_cos:.6f}")
-    assert exact_pre_cos > 0.96, f"Short chunked LSE merge mismatch: {exact_pre_cos}"
-    assert exact_dec_cos > 0.96, f"Short decode mismatch: {exact_dec_cos}"
+    print(
+        f"[mini_llama short-48 k={k_bits} {device} {str(dtype).split('.')[-1]}] "
+        f"chunk_lse_cos={exact_pre_cos:.6f}, dec_cos={exact_dec_cos:.6f}"
+    )
+    assert exact_pre_cos > min_short_cos, f"Short chunked LSE merge mismatch (k={k_bits}): {exact_pre_cos}"
+    assert exact_dec_cos > min_short_cos, f"Short decode mismatch (k={k_bits}): {exact_dec_cos}"
 
     # 1. Multi-page quantized test (`L = 192` + 8 greedy decode steps -> 2 x 128-token logical pages)
     prompt = torch.randint(10, 1000, (1, 192), device=device)
@@ -230,6 +242,7 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
         auto_calibrate_on_prefill=True,
         shuffle_page_pool=True,
         record_timing=True,
+        k_bits=k_bits,
     )
     with torch.inference_mode():
         kt_out = model.generate(
@@ -265,6 +278,7 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
         cpuinfer=ci,
         auto_calibrate_on_prefill=True,
         shuffle_page_pool=True,
+        k_bits=k_bits,
     )
     with torch.inference_mode():
         _ = model(input_ids=prompt[:, :96], past_key_values=cache_chunk, use_cache=True)
@@ -276,13 +290,14 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
     assert cache_chunk.get_seq_length(0) == 192
 
     print(
-        f"[mini_llama QUANT {device} {str(dtype).split('.')[-1]}] "
+        f"[mini_llama QUANT k={k_bits} {device} {str(dtype).split('.')[-1]}] "
         f"prefill_cos={cos_prefill:.6f}, dec1_cos={cos_dec1:.6f}, chunked_cos={cos_chunk_vs_ref:.6f}, "
         f"bpw={cache_1shot.effective_bpw():.3f}, ref_tok={ref_tokens[:4]}, kt_tok={kt_tokens[:4]}"
     )
-    assert cos_prefill > 0.999, f"1-shot prefill logits drifted: {cos_prefill}"
-    assert cos_dec1 > 0.95, f"Decode logits drifted: {cos_dec1}"
-    assert cos_chunk_vs_ref > 0.95, f"Chunked prefill LSE-merged logits drifted: {cos_chunk_vs_ref}"
+    assert abs(cache_1shot.effective_bpw() - expected_bpw) < 1e-6
+    assert cos_prefill > 0.999, f"1-shot prefill logits drifted (k={k_bits}): {cos_prefill}"
+    assert cos_dec1 > min_dec_cos, f"Decode logits drifted (k={k_bits}): {cos_dec1}"
+    assert cos_chunk_vs_ref > min_dec_cos, f"Chunked prefill LSE-merged logits drifted (k={k_bits}): {cos_chunk_vs_ref}"
 
     # Verify reset() reclaims all pages cleanly
     cache_1shot.reset()
@@ -292,7 +307,8 @@ def _run_mini_llama_e2e(device: str, dtype: torch.dtype, ci):
 @_cpu_mark
 def test_mini_llama_cpu_and_hybrid_cuda():
     ci = _make_cpuinfer(2, 6)
-    _run_mini_llama_e2e("cpu", torch.bfloat16, ci)
+    for kb in (2, 1):
+        _run_mini_llama_e2e("cpu", torch.bfloat16, ci, k_bits=kb)
     if torch.cuda.is_available():
         # Prefer A100 if present (BF16 native); fall back to cuda:0 FP16 on V100
         best_dev = "cuda:0"
@@ -302,7 +318,8 @@ def test_mini_llama_cpu_and_hybrid_cuda():
                 best_dev = f"cuda:{idx}"
                 best_dt = torch.bfloat16
                 break
-        _run_mini_llama_e2e(best_dev, best_dt, ci)
+        for kb in (2, 1):
+            _run_mini_llama_e2e(best_dev, best_dt, ci, k_bits=kb)
 
 
 if __name__ == "__main__":

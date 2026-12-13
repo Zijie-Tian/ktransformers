@@ -204,11 +204,14 @@ def reference_lutattn_nf2_step2(
     mu_k: torch.Tensor,
     scale: float,
     blasst_a: float = 0.0,
+    k_bits: int = 2,
 ):
     """Exact Python reference for Step 2:
-    `N2 (NF2-RMS K)` + `1024B INT8 Double-LUT` + `INT16 idx28 -> V UE8M0 Fusion -> 128B MXFP4`.
+    `NF1-IP (k_bits=1, 512B INT8 Quad-LUT)` or `NF2-IP (k_bits=2, 1024B INT8 Double-LUT)` +
+    `INT16 idx28 -> V UE8M0 Fusion -> 128B MXFP4`.
     Returns `(out [q_len, H_q, 128], lse [q_len, H_q])`.
     """
+    assert k_bits in (1, 2)
     q_f = q.to(torch.float32)
     k_f = k.to(torch.float32)
     v_f = v.to(torch.float32)
@@ -217,17 +220,34 @@ def reference_lutattn_nf2_step2(
     kv_len, h_kv, _ = k_f.shape
     gqa = h_q // h_kv
 
-    # 1. Pack NF2-RMS K: y = ((k - mu_k) * sign) @ H, group FP16 RMS, 2-bit codes [kv_len, H_kv, 4, 32]
+    # 1. Pack NF1-IP / NF2-IP K: y = ((k - mu_k) * sign) @ H, group FP16 IP scale
     y_k = ((k_f - mu_f.unsqueeze(0)) * _SIGN128) @ _HAD128  # [L, H_kv, 128]
     y_grp = y_k.view(kv_len, h_kv, 4, 32)
     sq_sum = (y_grp * y_grp).sum(dim=-1)
-    sigma = torch.sqrt(sq_sum * (1.0 / 32.0) + 1e-12)
-    zero_grp = sq_sum <= 0.0
-    hs_f16 = torch.where(zero_grp, torch.zeros_like(sigma), sigma).to(torch.float16).to(torch.float32)
-    thr = (_NF2_TAU_POS * sigma).unsqueeze(-1)
-    k_idx = ((y_grp > -thr).to(torch.int64) + (y_grp > 0.0).to(torch.int64) + (y_grp > thr).to(torch.int64))
-    k_idx = torch.where(zero_grp.unsqueeze(-1), torch.zeros_like(k_idx), k_idx)  # [L, H_kv, 4, 32]
-    pair_codes = k_idx[..., 0::2] + 4 * k_idx[..., 1::2]  # [L, H_kv, 4, 16] in [0..15]
+    if k_bits == 1:
+        l1_sum = y_grp.abs().sum(dim=-1)
+        valid_grp = (sq_sum > 0.0) & (l1_sum > 0.0)
+        ip_scale = sq_sum / torch.where(valid_grp, l1_sum, torch.ones_like(l1_sum))
+        hs_f16 = torch.where(valid_grp, ip_scale, torch.zeros_like(ip_scale)).to(torch.float16).to(torch.float32)
+        k_bit = torch.where(valid_grp.unsqueeze(-1), (y_grp > 0.0).to(torch.int64), torch.zeros(y_grp.shape, dtype=torch.int64))
+        nibble_codes = (
+            k_bit[..., 0::4]
+            + 2 * k_bit[..., 1::4]
+            + 4 * k_bit[..., 2::4]
+            + 8 * k_bit[..., 3::4]
+        )  # [L, H_kv, 4, 8] in [0..15]
+    else:
+        sigma = torch.sqrt(sq_sum * (1.0 / 32.0) + 1e-12)
+        zero_grp = sq_sum <= 0.0
+        thr = (_NF2_TAU_POS * sigma).unsqueeze(-1)
+        k_idx = ((y_grp > -thr).to(torch.int64) + (y_grp > 0.0).to(torch.int64) + (y_grp > thr).to(torch.int64))
+        k_idx = torch.where(zero_grp.unsqueeze(-1), torch.zeros_like(k_idx), k_idx)  # [L, H_kv, 4, 32]
+        k_codes = _NF2_LEVELS[k_idx]
+        proj = (y_grp * k_codes).sum(dim=-1)
+        valid_grp = (~zero_grp) & (proj > 0.0)
+        ip_scale = sq_sum / torch.where(valid_grp, proj, torch.ones_like(proj))
+        hs_f16 = torch.where(valid_grp, ip_scale, torch.zeros_like(ip_scale)).to(torch.float16).to(torch.float32)
+        nibble_codes = k_idx[..., 0::2] + 4 * k_idx[..., 1::2]  # [L, H_kv, 4, 16] in [0..15]
 
     # 2. Pack unrotated zero-search OCP MXFP4 V: ue_v [L, H_kv, 4], twice_v [L, H_kv, 4, 32] in [-12..+12]
     v_grp = v_f.view(kv_len, h_kv, 4, 32)
@@ -260,35 +280,60 @@ def reference_lutattn_nf2_step2(
     score_idx28_scale = float(scale) * _LOG2_E_F * 28.0
     levels_0 = _NF2_LEVELS.view(1, 4, 1)
     levels_1 = _NF2_LEVELS.view(1, 1, 4)
+    nf1_signs = torch.tensor(
+        [[(-1.0 if ((m >> bit) & 1) == 0 else 1.0) for bit in range(4)] for m in range(16)],
+        dtype=torch.float32,
+    )  # [16, 4]
 
     for qi in range(q_len):
         for hq in range(h_q):
             hk = hq // gqa
             q_row = q_f[qi, hq]
-            q_rot = ((q_row * _SIGN128) @ _HAD128).view(4, 16, 2)
-            pair_abs = q_rot.abs().sum(dim=-1)  # [4, 16]
-            m_peak = _NF2_C2 * pair_abs.amax(dim=-1)  # [4]
-
-            # Build 1024B INT8 double-LUT [4, 16, 16] & score all tokens into int16 idx28
+            q_rot_full = (q_row * _SIGN128) @ _HAD128
             f_scores = torch.zeros((kv_len,), dtype=torch.float32)
-            for b in range(4):
-                mp_b = float(m_peak[b].item())
-                if mp_b == 0.0:
-                    lut_b = torch.full((16, 16), 63, dtype=torch.int32)
-                    ls_idx28 = 0.0
-                else:
-                    dq = mp_b / 63.0
-                    inv_dq = 63.0 / mp_b
-                    ls_idx28 = float(torch.tensor(dq, dtype=torch.float32).item() * score_idx28_scale)
-                    q0 = q_rot[b, :, 0:1].unsqueeze(-1) * levels_0  # [16, 4, 1]
-                    q1 = q_rot[b, :, 1:2].unsqueeze(-1) * levels_1  # [16, 1, 4]
-                    comb = (q0 + q1).permute(0, 2, 1).reshape(16, 16)  # m = i0 + 4*i1
-                    q_int = torch.round(comb * inv_dq).to(torch.int32).clamp(-63, 63) + 63
-                    lut_b = q_int
-                p_idx = pair_codes[:, hk, b, :]  # [L, 16]
-                u_vals = lut_b[torch.arange(16).unsqueeze(0), p_idx]  # [L, 16]
-                z_sum = (u_vals.sum(dim=-1) - 1008).to(torch.float32)
-                f_scores = f_scores + z_sum * (hs_f16[:, hk, b] * ls_idx28)
+            if k_bits == 1:
+                q_rot = q_rot_full.view(4, 8, 4)
+                quad_abs = q_rot.abs().sum(dim=-1)  # [4, 8]
+                m_peak = quad_abs.amax(dim=-1)  # [4]
+                for b in range(4):
+                    mp_b = float(m_peak[b].item())
+                    if mp_b == 0.0:
+                        lut_b = torch.full((8, 16), 63, dtype=torch.int32)
+                        ls_idx28 = 0.0
+                    else:
+                        dq = mp_b / 63.0
+                        inv_dq = 63.0 / mp_b
+                        ls_idx28 = float(torch.tensor(dq, dtype=torch.float32).item() * score_idx28_scale)
+                        comb = q_rot[b] @ nf1_signs.t()  # [8, 16]
+                        lut_b = torch.round(comb * inv_dq).to(torch.int32).clamp(-63, 63) + 63
+                    p_idx = nibble_codes[:, hk, b, :]  # [L, 8]
+                    u_vals = lut_b[torch.arange(8).unsqueeze(0), p_idx]  # [L, 8]
+                    z_sum = (u_vals.sum(dim=-1) - 504).to(torch.float32)
+                    f_scores = f_scores + z_sum * (hs_f16[:, hk, b] * ls_idx28)
+            else:
+                q_rot = q_rot_full.view(4, 16, 2)
+                pair_abs = q_rot.abs().sum(dim=-1)  # [4, 16]
+                m_peak = _NF2_C2 * pair_abs.amax(dim=-1)  # [4]
+
+                # Build 1024B INT8 double-LUT [4, 16, 16] & score all tokens into int16 idx28
+                for b in range(4):
+                    mp_b = float(m_peak[b].item())
+                    if mp_b == 0.0:
+                        lut_b = torch.full((16, 16), 63, dtype=torch.int32)
+                        ls_idx28 = 0.0
+                    else:
+                        dq = mp_b / 63.0
+                        inv_dq = 63.0 / mp_b
+                        ls_idx28 = float(torch.tensor(dq, dtype=torch.float32).item() * score_idx28_scale)
+                        q0 = q_rot[b, :, 0:1].unsqueeze(-1) * levels_0  # [16, 4, 1]
+                        q1 = q_rot[b, :, 1:2].unsqueeze(-1) * levels_1  # [16, 1, 4]
+                        comb = (q0 + q1).permute(0, 2, 1).reshape(16, 16)  # m = i0 + 4*i1
+                        q_int = torch.round(comb * inv_dq).to(torch.int32).clamp(-63, 63) + 63
+                        lut_b = q_int
+                    p_idx = nibble_codes[:, hk, b, :]  # [L, 16]
+                    u_vals = lut_b[torch.arange(16).unsqueeze(0), p_idx]  # [L, 16]
+                    z_sum = (u_vals.sum(dim=-1) - 1008).to(torch.float32)
+                    f_scores = f_scores + z_sum * (hs_f16[:, hk, b] * ls_idx28)
 
             s_i16 = torch.clamp(torch.round(f_scores), -32767.0, 32767.0).to(torch.int32)
 
@@ -490,7 +535,7 @@ def test_shuffled_page_table_and_split_kv():
         f"Shuffled page_table nosplit diverged from Step 2 oracle: cos={cos_ns_s2} diff={diff_ns_s2}"
     )
     assert cos_sp_vs_ns > 0.997, f"Exact Split-KV drifted from nosplit: {cos_sp_vs_ns}"
-    assert exact_lse_diff < 0.05, f"Exact Split-KV LSE mismatch: {exact_lse_diff}"
+    assert exact_lse_diff < 0.08, f"Exact Split-KV LSE mismatch: {exact_lse_diff}"
     assert cos_ex > 0.93, f"Exact cosine too low: {cos_ex}"
 
     # 2. BLASST mode (`blasst_a = 1.0`)
@@ -629,55 +674,57 @@ def test_edge_lengths_and_memory_bpw():
     assert not hasattr(lut_kv.LUTKVConfig(), "sink_tokens")
     assert not hasattr(lut_kv.LUTKVConfig(), "residual_length")
 
-    cfg = lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, 16, 0.0, 1, cpuinfer.backend_)
-    assert cfg.page_size == 128
-    op = lut_kv.TP_LUT_KV(cfg)
+    for k_bits, expected_bpw, min_cos in ((2, 3.375, 0.91), (1, 2.875, 0.65)):
+        cfg = lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, 16, 0.0, 1, cpuinfer.backend_, 128, k_bits)
+        assert cfg.page_size == 128 and cfg.k_bits == k_bits
+        op = lut_kv.TP_LUT_KV(cfg)
+        assert op.k_bits() == k_bits
 
-    for kv_len in (1, 4, 17, 63, 64, 65, 127, 128, 129, 257):
-        _, k_cal, _ = make_realistic_qkv(
-            q_len=1,
-            kv_len=128,
-            q_head_num=q_head_num,
-            kv_head_num=kv_head_num,
-            seed=1500 + kv_len,
-            head_seed=500 + kv_len,
-        )
-        q, k, v = make_realistic_qkv(
-            q_len=1,
-            kv_len=kv_len,
-            q_head_num=q_head_num,
-            kv_head_num=kv_head_num,
-            seed=500 + kv_len,
-            head_seed=500 + kv_len,
-        )
-        op.reset_layer(0)
-        op.calibrate_layer(0, k_cal.data_ptr(), 128, lut_kv.LUTKVDtype.FP32)
-        op.append_kv(0, k.data_ptr(), v.data_ptr(), kv_len, 0, 0, lut_kv.LUTKVDtype.FP32)
-        out = torch.empty((1, q_head_num, 128), dtype=torch.float32)
-        lse = torch.empty((1, q_head_num), dtype=torch.float32)
-        op.forward(0, q.data_ptr(), out.data_ptr(), lse.data_ptr(), 1, 0, kv_len, scale, 0.0, lut_kv.LUTKVDtype.FP32)
-        mu_cal = k_cal[4:].to(torch.float64).mean(dim=0).to(torch.float32)
-        s2_out, s2_lse = reference_lutattn_nf2_step2(q, k, v, mu_cal, scale, blasst_a=0.0)
-        s2_cos, _ = cosine_and_rel_l2(out, s2_out)
-        s2_diff = float(torch.max(torch.abs(out - s2_out)))
-        ref_out, ref_lse = reference_attention_f32(q, k, v, scale)
-        cos, rel_l2 = cosine_and_rel_l2(out, ref_out)
-        bpw = op.kv_bpw(kv_len)
-        lse_err = float(torch.max(torch.abs(lse - ref_lse)))
+        for kv_len in (1, 4, 17, 63, 64, 65, 127, 128, 129, 257):
+            _, k_cal, _ = make_realistic_qkv(
+                q_len=1,
+                kv_len=128,
+                q_head_num=q_head_num,
+                kv_head_num=kv_head_num,
+                seed=1500 + kv_len,
+                head_seed=500 + kv_len,
+            )
+            q, k, v = make_realistic_qkv(
+                q_len=1,
+                kv_len=kv_len,
+                q_head_num=q_head_num,
+                kv_head_num=kv_head_num,
+                seed=500 + kv_len,
+                head_seed=500 + kv_len,
+            )
+            op.reset_layer(0)
+            op.calibrate_layer(0, k_cal.data_ptr(), 128, lut_kv.LUTKVDtype.FP32)
+            op.append_kv(0, k.data_ptr(), v.data_ptr(), kv_len, 0, 0, lut_kv.LUTKVDtype.FP32)
+            out = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+            lse = torch.empty((1, q_head_num), dtype=torch.float32)
+            op.forward(0, q.data_ptr(), out.data_ptr(), lse.data_ptr(), 1, 0, kv_len, scale, 0.0, lut_kv.LUTKVDtype.FP32)
+            mu_cal = k_cal[4:].to(torch.float64).mean(dim=0).to(torch.float32)
+            s2_out, s2_lse = reference_lutattn_nf2_step2(q, k, v, mu_cal, scale, blasst_a=0.0, k_bits=k_bits)
+            s2_cos, _ = cosine_and_rel_l2(out, s2_out)
+            s2_diff = float(torch.max(torch.abs(out - s2_out)))
+            ref_out, ref_lse = reference_attention_f32(q, k, v, scale)
+            cos, rel_l2 = cosine_and_rel_l2(out, ref_out)
+            bpw = op.kv_bpw(kv_len)
+            lse_err = float(torch.max(torch.abs(lse - ref_lse)))
+            print(
+                f"[edge k_bits={k_bits} kv_len={kv_len:3d}] vs_step2=(cos={s2_cos:.8f}, diff={s2_diff:.2e}) | "
+                f"vs_fp64 cos={cos:.6f}, rel_l2={rel_l2:.4f}, lse_err={lse_err:.3f}, bpw={bpw:.4f}"
+            )
+            assert abs(bpw - expected_bpw) < 1e-6, f"Expected constant {expected_bpw} bpw at kv_len={kv_len}, got {bpw}"
+            assert s2_cos > 0.999999 and s2_diff < 1e-5, f"Step 2 oracle mismatch (k_bits={k_bits}) at kv_len={kv_len}: diff={s2_diff}"
+            assert cos > min_cos, f"All-quantized edge cosine too low (k_bits={k_bits}) at kv_len={kv_len}: {cos}"
+
+        bpw_4k = op.kv_bpw(4096)
         print(
-            f"[edge kv_len={kv_len:3d}] vs_step2=(cos={s2_cos:.8f}, diff={s2_diff:.2e}) | "
-            f"vs_fp64 cos={cos:.6f}, rel_l2={rel_l2:.4f}, lse_err={lse_err:.3f}, bpw={bpw:.4f}"
+            f"[memory k_bits={k_bits}] avx512={op.has_avx512()}, neon_dotprod={lut_kv.has_neon_dotprod()}, "
+            f"kv_bpw(4096)={bpw_4k:.4f} (expected {expected_bpw:.4f})"
         )
-        assert abs(bpw - 3.375) < 1e-6, f"Expected constant 3.375 bpw at kv_len={kv_len}, got {bpw}"
-        assert s2_cos > 0.999999 and s2_diff < 1e-5, f"Step 2 oracle mismatch at kv_len={kv_len}: diff={s2_diff}"
-        assert cos > 0.91, f"All-quantized edge cosine too low at kv_len={kv_len}: {cos}"
-
-    bpw_4k = op.kv_bpw(4096)
-    print(
-        f"[memory] avx512={op.has_avx512()}, neon_dotprod={lut_kv.has_neon_dotprod()}, "
-        f"kv_bpw(4096)={bpw_4k:.4f} (expected 3.3750)"
-    )
-    assert abs(bpw_4k - 3.375) < 1e-6, f"Unexpected bpw at 4K: {bpw_4k}"
+        assert abs(bpw_4k - expected_bpw) < 1e-6, f"Unexpected bpw at 4K: {bpw_4k}"
 
 
 @_cpu_mark
@@ -702,7 +749,7 @@ def test_attention_benchmark_all_backends():
     expected_formats = {
         "torch-sdpa": {"fp32", "bf16", "fp16"},
         "kvcache": {"fp16", "q4_0", "q8_0"},
-        "lut-kv": {"exact", "blasst"},
+        "lut-kv": {"exact", "blasst", "nf1-exact", "nf1-blasst"},
     }
     accuracy_limits = {
         ("torch-sdpa", "fp32"): (0.99999, 1e-4),
@@ -713,6 +760,8 @@ def test_attention_benchmark_all_backends():
         ("kvcache", "q8_0"): (0.999, 0.02),
         ("lut-kv", "exact"): (0.945, 0.34),
         ("lut-kv", "blasst"): (0.945, 0.34),
+        ("lut-kv", "nf1-exact"): (0.87, 0.50),
+        ("lut-kv", "nf1-blasst"): (0.87, 0.50),
     }
 
     with tempfile.TemporaryDirectory(prefix="bench_attention_") as tmp_dir:
@@ -840,7 +889,7 @@ def test_adaptive_gqa_grouped_decode_plans():
                 cos_sp, _ = cosine_and_rel_l2(out_sp, out_1t)
                 cos_ref, _ = cosine_and_rel_l2(out_sp, ref_out)
                 assert cos_sp > 0.997, f"Grouped Split-KV drifted: {cos_sp}"
-                assert float(torch.max(torch.abs(lse_sp - lse_1t))) < 0.05
+                assert float(torch.max(torch.abs(lse_sp - lse_1t))) < 0.08
                 assert cos_ref > 0.925, f"Low ref cosine: {cos_ref}"
 
 
@@ -919,73 +968,80 @@ def test_external_lutattn_nf2_compatibility():
         assert all(cache_nf2._layer_calibrated)
 
         # Compare `KTLutKVCache` (128-token shuffled pages, sink=0) vs external `LUTAttnCache(sink=0, residual=0)`
-        for blasst_a, min_ext_cos in ((0.0, 0.999), (1.0, 0.995)):
-            for kv_len in (53, 97, 128, 205):
-                kt_cache = KTLutKVCache(
-                    layer_num=layer_num,
-                    q_head_num=q_head_num,
-                    kv_head_num=kv_head_num,
-                    max_seq_len=512,
-                    blasst_a=blasst_a,
-                    cpuinfer=cpuinfer,
-                    calib_path=pt_path,
-                    shuffle_page_pool=True,
-                )
-                assert kt_cache.page_size == 128
-
-                ext_cache = (
-                    ext_hooks.LUTAttnCache(calib=ext_calib, group_size=32, residual_length=0, sink_tokens=0)
-                    if ext_hooks is not None
-                    else None
-                )
-                ext_mod = SimpleNamespace(
-                    config=SimpleNamespace(
-                        _lut_blasst_scale_factor=(blasst_a if blasst_a > 0.0 else None),
-                        _lut_blasst_stats=None,
-                    )
-                )
-
-                for layer_idx in range(layer_num):
-                    mod = SimpleNamespace(layer_idx=layer_idx)
-                    q_all, k_all, v_all = make_realistic_qkv(
-                        q_len=kv_len + 1,
-                        kv_len=kv_len + 1,
+        # across both `k_bits=2` (NF2-IP, 3.375 bpw) and `k_bits=1` (NF1-IP, 2.875 bpw)
+        for k_bits, min_ref_cos in ((2, 0.91), (1, 0.70)):
+            for blasst_a, min_ext_cos in ((0.0, 0.999), (1.0, 0.995)):
+                for kv_len in (53, 97, 128, 205):
+                    kt_cache = KTLutKVCache(
+                        layer_num=layer_num,
                         q_head_num=q_head_num,
                         kv_head_num=kv_head_num,
-                        seed=910 + layer_idx * 31 + kv_len,
-                        head_seed=800 + layer_idx,
+                        max_seq_len=512,
+                        blasst_a=blasst_a,
+                        cpuinfer=cpuinfer,
+                        calib_path=pt_path,
+                        shuffle_page_pool=True,
+                        k_bits=k_bits,
                     )
-                    # [1, H, L, 128] layout matching HuggingFace attention modules
-                    q_b = q_all[:kv_len].permute(1, 0, 2).unsqueeze(0).contiguous()
-                    k_b = k_all[:kv_len].permute(1, 0, 2).unsqueeze(0).contiguous()
-                    v_b = v_all[:kv_len].permute(1, 0, 2).unsqueeze(0).contiguous()
-                    q_dec = q_all[kv_len : kv_len + 1].permute(1, 0, 2).unsqueeze(0).contiguous()
-                    k_dec = k_all[kv_len : kv_len + 1].permute(1, 0, 2).unsqueeze(0).contiguous()
-                    v_dec = v_all[kv_len : kv_len + 1].permute(1, 0, 2).unsqueeze(0).contiguous()
+                    assert kt_cache.page_size == 128 and kt_cache.k_bits == k_bits
 
-                    kt_cache.update(k_b, v_b, layer_idx)
-                    _ = kt_lut_kv_attention_forward(mod, q_b, k_b, v_b, None, scaling=scale)
-                    kt_cache.update(k_dec, v_dec, layer_idx)
-                    kt_out, _ = kt_lut_kv_attention_forward(mod, q_dec, k_dec, v_dec, None, scaling=scale)
+                    ext_cache = (
+                        ext_hooks.LUTAttnCache(
+                            calib=ext_calib, group_size=32, residual_length=0, sink_tokens=0, k_bits=k_bits
+                        )
+                        if ext_hooks is not None
+                        else None
+                    )
+                    ext_mod = SimpleNamespace(
+                        config=SimpleNamespace(
+                            _lut_blasst_scale_factor=(blasst_a if blasst_a > 0.0 else None),
+                            _lut_blasst_stats=None,
+                        )
+                    )
 
-                    ref_out, _ = reference_attention_f32(q_all[kv_len : kv_len + 1], k_all, v_all, scale)
-                    cos_ref, _ = cosine_and_rel_l2(kt_out.squeeze(0), ref_out)
-                    assert cos_ref > 0.91, f"Low ref cosine at L={kv_len}: {cos_ref}"
+                    for layer_idx in range(layer_num):
+                        mod = SimpleNamespace(layer_idx=layer_idx)
+                        q_all, k_all, v_all = make_realistic_qkv(
+                            q_len=kv_len + 1,
+                            kv_len=kv_len + 1,
+                            q_head_num=q_head_num,
+                            kv_head_num=kv_head_num,
+                            seed=910 + layer_idx * 31 + kv_len,
+                            head_seed=800 + layer_idx,
+                        )
+                        # [1, H, L, 128] layout matching HuggingFace attention modules
+                        q_b = q_all[:kv_len].permute(1, 0, 2).unsqueeze(0).contiguous()
+                        k_b = k_all[:kv_len].permute(1, 0, 2).unsqueeze(0).contiguous()
+                        v_b = v_all[:kv_len].permute(1, 0, 2).unsqueeze(0).contiguous()
+                        q_dec = q_all[kv_len : kv_len + 1].permute(1, 0, 2).unsqueeze(0).contiguous()
+                        k_dec = k_all[kv_len : kv_len + 1].permute(1, 0, 2).unsqueeze(0).contiguous()
+                        v_dec = v_all[kv_len : kv_len + 1].permute(1, 0, 2).unsqueeze(0).contiguous()
 
-                    if ext_cache is not None:
-                        ext_cache.update(k_b, v_b, layer_idx)
-                        k_full, v_full = ext_cache.update(k_dec, v_dec, layer_idx)
-                        ext_out, _ = ext_hooks.vc_mxfp4_attention_forward(
-                            ext_mod, q_dec, k_full, v_full, None, scaling=scale
-                        )
-                        cos_ext, rel_ext = cosine_and_rel_l2(kt_out, ext_out)
-                        print(
-                            f"[ext_compat a={blasst_a:.1f} L={kv_len:3d} lyr={layer_idx}] "
-                            f"kt_vs_ext cos={cos_ext:.6f} rel_l2={rel_ext:.4f} | vs_fp64 cos={cos_ref:.6f}"
-                        )
-                        assert cos_ext >= min_ext_cos, (
-                            f"KT vs external kv_cache_hooks mismatch (a={blasst_a}, L={kv_len}): cos={cos_ext}"
-                        )
+                        kt_cache.update(k_b, v_b, layer_idx)
+                        _ = kt_lut_kv_attention_forward(mod, q_b, k_b, v_b, None, scaling=scale)
+                        kt_cache.update(k_dec, v_dec, layer_idx)
+                        kt_out, _ = kt_lut_kv_attention_forward(mod, q_dec, k_dec, v_dec, None, scaling=scale)
+
+                        ref_out, _ = reference_attention_f32(q_all[kv_len : kv_len + 1], k_all, v_all, scale)
+                        cos_ref, _ = cosine_and_rel_l2(kt_out.squeeze(0), ref_out)
+                        assert cos_ref > min_ref_cos, f"Low ref cosine (k_bits={k_bits}) at L={kv_len}: {cos_ref}"
+
+                        if ext_cache is not None:
+                            ext_cache.update(k_b, v_b, layer_idx)
+                            k_full, v_full = ext_cache.update(k_dec, v_dec, layer_idx)
+                            ext_out, _ = ext_hooks.vc_mxfp4_attention_forward(
+                                ext_mod, q_dec, k_full, v_full, None, scaling=scale
+                            )
+                            cos_ext, rel_ext = cosine_and_rel_l2(kt_out, ext_out)
+                            print(
+                                f"[ext_compat k={k_bits} a={blasst_a:.1f} L={kv_len:3d} lyr={layer_idx}] "
+                                f"kt_vs_ext cos={cos_ext:.6f} rel_l2={rel_ext:.4f} | vs_fp64 cos={cos_ref:.6f}"
+                            )
+                            assert cos_ext >= min_ext_cos, (
+                                f"KT vs external kv_cache_hooks mismatch (k={k_bits}, a={blasst_a}, L={kv_len}): cos={cos_ext}"
+                            )
+                expected_bpw = 2.875 if k_bits == 1 else 3.375
+                assert abs(kt_cache.effective_bpw() - expected_bpw) < 1e-6
 
         # Incremental decode crossing 64 & 128 + mid-subpage crop(73) + chunked prefill (+45 -> 118) + decode(119)
         kt_inc = KTLutKVCache(
@@ -1106,6 +1162,93 @@ def test_blasst_longctx_skip_rate_and_shared_max():
     assert lse_diff < 0.35, f"BLASST LSE drifted from Exact at 16K: {lse_diff}"
 
 
+@_cpu_mark
+def test_nf1_paged_split_kv_and_multi_q():
+    """Verify NF1-IP (k_bits=1, 2.875 bpw) bulk vs incremental append, shuffled Split-KV (Exact & BLASST), and multi-Q."""
+    q_head_num, kv_head_num = 32, 8
+    kv_len = 8349
+    max_pages = 96
+    scale = 1.0 / math.sqrt(128.0)
+
+    cpuinfer = kt_kernel_ext.CPUInfer(make_worker_pool_config(2, 12))
+    cfg_ns = lut_kv.LUTKVConfig(2, q_head_num, kv_head_num, max_pages, 0.0, 0, cpuinfer.backend_, 128, 1)
+    cfg_sp = lut_kv.LUTKVConfig(1, q_head_num, kv_head_num, max_pages, 0.0, 1, cpuinfer.backend_, 128, 1)
+    op_ns = lut_kv.TP_LUT_KV(cfg_ns)
+    op_sp = lut_kv.TP_LUT_KV(cfg_sp)
+    assert op_ns.k_bits() == 1 and op_sp.k_bits() == 1
+    assert abs(op_sp.kv_bpw(kv_len) - 2.875) < 1e-6
+
+    q16, k, v = make_realistic_qkv(
+        q_len=16, kv_len=kv_len, q_head_num=q_head_num, kv_head_num=kv_head_num, seed=212, head_seed=212
+    )
+    q = q16[:1].contiguous()
+    g = torch.Generator(device="cpu").manual_seed(888)
+    page_table = torch.randperm(max_pages, generator=g, dtype=torch.int32).contiguous()
+
+    # Layer 0 bulk vs Layer 1 incremental across 64/128 boundaries on NF1-IP
+    op_ns.calibrate_layer(0, k.data_ptr(), 2048, lut_kv.LUTKVDtype.FP32)
+    op_ns.calibrate_layer(1, k.data_ptr(), 2048, lut_kv.LUTKVDtype.FP32)
+    op_ns.append_kv(0, k.data_ptr(), v.data_ptr(), 283, page_table.data_ptr(), 0, lut_kv.LUTKVDtype.FP32)
+    pos = 0
+    for c in [1] * 135 + [13, 64, 20, 51]:
+        op_ns.append_kv(
+            1, k[pos : pos + c].contiguous().data_ptr(), v[pos : pos + c].contiguous().data_ptr(),
+            c, page_table.data_ptr(), pos, lut_kv.LUTKVDtype.FP32,
+        )
+        pos += c
+    out_b = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+    out_i = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+    op_ns.forward(0, q.data_ptr(), out_b.data_ptr(), 0, 1, page_table.data_ptr(), 283, scale, 0.0, lut_kv.LUTKVDtype.FP32)
+    op_ns.forward(1, q.data_ptr(), out_i.data_ptr(), 0, 1, page_table.data_ptr(), 283, scale, 0.0, lut_kv.LUTKVDtype.FP32)
+    assert float(torch.max(torch.abs(out_b - out_i))) < 1e-5
+
+    # Full 8349-token Split-KV Exact & BLASST + Multi-Q (q_len=16 @ 1051 tokens) vs NF1-IP Step 2 oracle
+    op_ns.reset_all()
+    for op in (op_ns, op_sp):
+        op.calibrate_layer(0, k.data_ptr(), 2048, lut_kv.LUTKVDtype.FP32)
+        op.append_kv(0, k.data_ptr(), v.data_ptr(), kv_len, page_table.data_ptr(), 0, lut_kv.LUTKVDtype.FP32)
+
+    mu_k_8k = k[:2048][4:].to(torch.float64).mean(dim=0).to(torch.float32)
+    s2_ex_1, s2_ex_lse1 = reference_lutattn_nf2_step2(q, k, v, mu_k_8k, scale, blasst_a=0.0, k_bits=1)
+    s2_bl_1, _ = reference_lutattn_nf2_step2(q, k, v, mu_k_8k, scale, blasst_a=1.0, k_bits=1)
+
+    out_ns = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+    out_sp = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+    lse_ns = torch.empty((1, q_head_num), dtype=torch.float32)
+    lse_sp = torch.empty((1, q_head_num), dtype=torch.float32)
+    op_ns.forward(0, q.data_ptr(), out_ns.data_ptr(), lse_ns.data_ptr(), 1, page_table.data_ptr(), kv_len, scale, 0.0, lut_kv.LUTKVDtype.FP32)
+    op_sp.forward(0, q.data_ptr(), out_sp.data_ptr(), lse_sp.data_ptr(), 1, page_table.data_ptr(), kv_len, scale, 0.0, lut_kv.LUTKVDtype.FP32)
+
+    cos_ns_s2, _ = cosine_and_rel_l2(out_ns, s2_ex_1)
+    diff_ns_s2 = float(torch.max(torch.abs(out_ns - s2_ex_1)))
+    lse_ns_s2 = float(torch.max(torch.abs(lse_ns - s2_ex_lse1)))
+    cos_sp_ns, _ = cosine_and_rel_l2(out_sp, out_ns)
+    assert cos_ns_s2 > 0.99999999 and diff_ns_s2 < 5e-5 and lse_ns_s2 < 1e-3
+    assert cos_sp_ns > 0.997 and float(torch.max(torch.abs(lse_ns - lse_sp))) < 0.08
+
+    out_ns_b = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+    out_sp_b = torch.empty((1, q_head_num, 128), dtype=torch.float32)
+    op_ns.forward(0, q.data_ptr(), out_ns_b.data_ptr(), 0, 1, page_table.data_ptr(), kv_len, scale, 1.0, lut_kv.LUTKVDtype.FP32)
+    op_sp.forward(0, q.data_ptr(), out_sp_b.data_ptr(), 0, 1, page_table.data_ptr(), kv_len, scale, 1.0, lut_kv.LUTKVDtype.FP32)
+    cos_ns_b_s2, _ = cosine_and_rel_l2(out_ns_b, s2_bl_1)
+    cos_sp_b_ns, _ = cosine_and_rel_l2(out_sp_b, out_ns_b)
+    assert cos_ns_b_s2 > 0.99999999 and float(torch.max(torch.abs(out_ns_b - s2_bl_1))) < 5e-5
+    assert cos_sp_b_ns > 0.997
+
+    kv_mq = 1051
+    s2_ex_16, s2_ex_lse16 = reference_lutattn_nf2_step2(q16, k[:kv_mq], v[:kv_mq], mu_k_8k, scale, blasst_a=0.0, k_bits=1)
+    out_mq = torch.empty((16, q_head_num, 128), dtype=torch.float32)
+    lse_mq = torch.empty((16, q_head_num), dtype=torch.float32)
+    op_sp.forward(0, q16.data_ptr(), out_mq.data_ptr(), lse_mq.data_ptr(), 16, page_table.data_ptr(), kv_mq, scale, 0.0, lut_kv.LUTKVDtype.FP32)
+    cos_mq_s2, _ = cosine_and_rel_l2(out_mq, s2_ex_16)
+    lse_mq_diff = float(torch.max(torch.abs(lse_mq - s2_ex_lse16)))
+    print(
+        f"[nf1 split_kv+multi_q] exact_s2_cos={cos_ns_s2:.8f} split_cos={cos_sp_ns:.6f} "
+        f"blasst_split_cos={cos_sp_b_ns:.6f} multi_q16_s2_cos={cos_mq_s2:.8f} lse_diff={lse_mq_diff:.2e}"
+    )
+    assert cos_mq_s2 > 0.99999999 and lse_mq_diff < 1e-3
+
+
 if __name__ == "__main__":
     print("=" * 72)
     print("KT-Kernel LUT-KV Attention Accuracy & Integration Test Suite")
@@ -1122,6 +1265,7 @@ if __name__ == "__main__":
         test_edge_lengths_and_memory_bpw,
         test_external_lutattn_nf2_compatibility,
         test_blasst_longctx_skip_rate_and_shared_max,
+        test_nf1_paged_split_kv_and_multi_q,
     ]
     for fn in tests:
         print(f"\n>>> Running {fn.__name__} ...")

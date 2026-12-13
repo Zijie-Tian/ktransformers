@@ -1,5 +1,10 @@
-/* NEON packers for canonical `lutattn` (`NF2-RMS` K + zero-search MXFP4 V). */
+/* NEON packers for canonical `lutattn` (`NF2-IP` / `NF1-IP` K + zero-search MXFP4 V). */
 #define NEON_PACK_INLINE static inline LUT_KV_TARGET_NEON __attribute__((always_inline))
+
+static const uint8_t k_nf1_bit_weights16[16] __attribute__((aligned(16))) = {
+    1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+    1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u
+};
 
 NEON_PACK_INLINE float pack_max_abs32_neon(const float *values) {
     float32x4_t p0 = vmaxq_f32(vabsq_f32(vld1q_f32(values +  0)),
@@ -42,11 +47,10 @@ static void fwht128_neon(float v[LUT_KV_D_HEAD]) {
     }
 }
 
-/* Single-pass pure-register NEON NF2-RMS group encoder (`G = 32`):
+/* Single-pass pure-register NEON NF2-IP group encoder (`G = 32`):
  *   1. Exact 512->256->128->scalar pairwise sum-of-squares tree matching Scalar & AVX-512 bit-for-bit.
- *   2. Hardware FP16 conversion of `sigma_b = sqrt(sq_sum / 32 + 1e-12f)` (`0` when `sq_sum == 0`).
- *   3. Threshold comparison `idx_j = (y_j > -T_b) + (y_j > 0) + (y_j > +T_b)` packed via
- *      `0x01041040u` multiplier into adjacent 2-channel 4-bit nibbles `lo | (hi << 4)`.
+ *   2. RMS threshold `T_b = 0.98159882f * sqrt(sq_sum / 32 + 1e-12f)` assigns fixed NF2 codes `c`.
+ *   3. Exact pairwise `<y, c>` inner-product projection -> FP16 IP scale `sq_sum / <y, c>`.
  */
 NEON_PACK_INLINE uint32x4_t nf2_idx4_u32_neon(float32x4_t vy,
                                               float32x4_t v_neg_thr,
@@ -59,37 +63,24 @@ NEON_PACK_INLINE uint32x4_t nf2_idx4_u32_neon(float32x4_t vy,
     return c;
 }
 
-NEON_PACK_INLINE uint8x8_t nf2_pack_group32_bytes_neon(float32x4_t x0, float32x4_t x1,
-                                                       float32x4_t x2, float32x4_t x3,
-                                                       float32x4_t x4, float32x4_t x5,
-                                                       float32x4_t x6, float32x4_t x7,
-                                                       float thr) {
-    const float32x4_t v_zero    = vdupq_n_f32(0.0f);
-    const float32x4_t v_pos_thr = vdupq_n_f32(thr);
-    const float32x4_t v_neg_thr = vdupq_n_f32(-thr);
-    const uint32x4_t  v_magic   = vdupq_n_u32(0x01041040u);
-
-    uint16x8_t u16_01 = vcombine_u16(vmovn_u32(nf2_idx4_u32_neon(x0, v_neg_thr, v_zero, v_pos_thr)),
-                                     vmovn_u32(nf2_idx4_u32_neon(x1, v_neg_thr, v_zero, v_pos_thr)));
-    uint16x8_t u16_23 = vcombine_u16(vmovn_u32(nf2_idx4_u32_neon(x2, v_neg_thr, v_zero, v_pos_thr)),
-                                     vmovn_u32(nf2_idx4_u32_neon(x3, v_neg_thr, v_zero, v_pos_thr)));
-    uint16x8_t u16_45 = vcombine_u16(vmovn_u32(nf2_idx4_u32_neon(x4, v_neg_thr, v_zero, v_pos_thr)),
-                                     vmovn_u32(nf2_idx4_u32_neon(x5, v_neg_thr, v_zero, v_pos_thr)));
-    uint16x8_t u16_67 = vcombine_u16(vmovn_u32(nf2_idx4_u32_neon(x6, v_neg_thr, v_zero, v_pos_thr)),
-                                     vmovn_u32(nf2_idx4_u32_neon(x7, v_neg_thr, v_zero, v_pos_thr)));
-
-    uint8x16_t idx_lo = vcombine_u8(vmovn_u16(u16_01), vmovn_u16(u16_23));
-    uint8x16_t idx_hi = vcombine_u8(vmovn_u16(u16_45), vmovn_u16(u16_67));
-
-    uint32x4_t pk_lo = vshrq_n_u32(vmulq_u32(vreinterpretq_u32_u8(idx_lo), v_magic), 24);
-    uint32x4_t pk_hi = vshrq_n_u32(vmulq_u32(vreinterpretq_u32_u8(idx_hi), v_magic), 24);
-    return vmovn_u16(vcombine_u16(vmovn_u32(pk_lo), vmovn_u32(pk_hi)));
+NEON_PACK_INLINE float32x4_t nf2_levels_from_idx4_neon(uint32x4_t idx4,
+                                                       uint8x16_t v_lv_tbl,
+                                                       uint32x4_t v_mul4,
+                                                       uint32x4_t v_b0123) {
+    uint32x4_t bidx = vmlaq_u32(v_b0123, idx4, v_mul4);
+    return vreinterpretq_f32_u8(vqtbl1q_u8(v_lv_tbl, vreinterpretq_u8_u32(bidx)));
 }
 
 NEON_PACK_INLINE void pack_nf2_k_token_neon(const float y[LUT_KV_D_HEAD],
                                             int t,
                                             lut_k_page64_t *restrict dst) {
     const int byte_slot = k_tok_byte_slot(t);
+    const float32x4_t v_zero   = vdupq_n_f32(0.0f);
+    const uint32x4_t  v_magic  = vdupq_n_u32(0x01041040u);
+    const uint8x16_t  v_lv_tbl = vreinterpretq_u8_f32(vld1q_f32(k_nf2_levels));
+    const uint32x4_t  v_mul4   = vdupq_n_u32(0x04040404u);
+    const uint32x4_t  v_b0123  = vdupq_n_u32(0x03020100u);
+
     for (int b = 0; b < 4; ++b) {
         const float *grp = y + 32 * b;
         float32x4_t x0 = vld1q_f32(grp +  0), x1 = vld1q_f32(grp +  4);
@@ -114,15 +105,114 @@ NEON_PACK_INLINE void pack_nf2_k_token_neon(const float y[LUT_KV_D_HEAD],
         }
 
         float sigma = sqrtf(sq_sum * (1.0f / 32.0f) + LUT_KV_NF2_RMS_EPS);
-        float16x4_t h_vec = vcvt_f16_f32(vdupq_n_f32(sigma));
+        float thr   = LUT_KV_NF2_TAU_POS * sigma;
+        float32x4_t v_pos_thr = vdupq_n_f32(thr);
+        float32x4_t v_neg_thr = vdupq_n_f32(-thr);
+
+        uint32x4_t i0 = nf2_idx4_u32_neon(x0, v_neg_thr, v_zero, v_pos_thr);
+        uint32x4_t i1 = nf2_idx4_u32_neon(x1, v_neg_thr, v_zero, v_pos_thr);
+        uint32x4_t i2 = nf2_idx4_u32_neon(x2, v_neg_thr, v_zero, v_pos_thr);
+        uint32x4_t i3 = nf2_idx4_u32_neon(x3, v_neg_thr, v_zero, v_pos_thr);
+        uint32x4_t i4 = nf2_idx4_u32_neon(x4, v_neg_thr, v_zero, v_pos_thr);
+        uint32x4_t i5 = nf2_idx4_u32_neon(x5, v_neg_thr, v_zero, v_pos_thr);
+        uint32x4_t i6 = nf2_idx4_u32_neon(x6, v_neg_thr, v_zero, v_pos_thr);
+        uint32x4_t i7 = nf2_idx4_u32_neon(x7, v_neg_thr, v_zero, v_pos_thr);
+
+        float32x4_t c0 = nf2_levels_from_idx4_neon(i0, v_lv_tbl, v_mul4, v_b0123);
+        float32x4_t c1 = nf2_levels_from_idx4_neon(i1, v_lv_tbl, v_mul4, v_b0123);
+        float32x4_t c2 = nf2_levels_from_idx4_neon(i2, v_lv_tbl, v_mul4, v_b0123);
+        float32x4_t c3 = nf2_levels_from_idx4_neon(i3, v_lv_tbl, v_mul4, v_b0123);
+        float32x4_t c4 = nf2_levels_from_idx4_neon(i4, v_lv_tbl, v_mul4, v_b0123);
+        float32x4_t c5 = nf2_levels_from_idx4_neon(i5, v_lv_tbl, v_mul4, v_b0123);
+        float32x4_t c6 = nf2_levels_from_idx4_neon(i6, v_lv_tbl, v_mul4, v_b0123);
+        float32x4_t c7 = nf2_levels_from_idx4_neon(i7, v_lv_tbl, v_mul4, v_b0123);
+
+        float32x4_t d04 = vfmaq_f32(vmulq_f32(x4, c4), x0, c0);
+        float32x4_t d15 = vfmaq_f32(vmulq_f32(x5, c5), x1, c1);
+        float32x4_t d26 = vfmaq_f32(vmulq_f32(x6, c6), x2, c2);
+        float32x4_t d37 = vfmaq_f32(vmulq_f32(x7, c7), x3, c3);
+        float32x4_t d4  = vaddq_f32(vaddq_f32(d04, d26), vaddq_f32(d15, d37));
+        float proj = (vgetq_lane_f32(d4, 0) + vgetq_lane_f32(d4, 2)) +
+                     (vgetq_lane_f32(d4, 1) + vgetq_lane_f32(d4, 3));
+        float ip_scale = (proj > 0.0f) ? (sq_sum / proj) : 0.0f;
+        float16x4_t h_vec = vcvt_f16_f32(vdupq_n_f32(ip_scale));
         dst->half_scales[b][t] = vget_lane_u16(vreinterpret_u16_f16(h_vec), 0);
 
-        float thr = LUT_KV_NF2_TAU_POS * sigma;
+        uint16x8_t u16_01 = vcombine_u16(vmovn_u32(i0), vmovn_u32(i1));
+        uint16x8_t u16_23 = vcombine_u16(vmovn_u32(i2), vmovn_u32(i3));
+        uint16x8_t u16_45 = vcombine_u16(vmovn_u32(i4), vmovn_u32(i5));
+        uint16x8_t u16_67 = vcombine_u16(vmovn_u32(i6), vmovn_u32(i7));
+        uint8x16_t idx_lo = vcombine_u8(vmovn_u16(u16_01), vmovn_u16(u16_23));
+        uint8x16_t idx_hi = vcombine_u8(vmovn_u16(u16_45), vmovn_u16(u16_67));
+        uint32x4_t pk_lo  = vshrq_n_u32(vmulq_u32(vreinterpretq_u32_u8(idx_lo), v_magic), 24);
+        uint32x4_t pk_hi  = vshrq_n_u32(vmulq_u32(vreinterpretq_u32_u8(idx_hi), v_magic), 24);
         uint8_t pk_bytes[8];
-        vst1_u8(pk_bytes, nf2_pack_group32_bytes_neon(x0, x1, x2, x3, x4, x5, x6, x7, thr));
+        vst1_u8(pk_bytes, vmovn_u16(vcombine_u16(vmovn_u32(pk_lo), vmovn_u32(pk_hi))));
         for (int sg = 0; sg < 8; ++sg) {
             dst->codes[b][sg][byte_slot] = pk_bytes[sg];
         }
+    }
+}
+
+NEON_PACK_INLINE void pack_nf1_k_token_neon(const float y[LUT_KV_D_HEAD],
+                                            int t,
+                                            lut_k_nf1_page64_t *restrict dst) {
+    const int byte_slot = k_tok_byte_slot(t);
+    const float32x4_t v_zero = vdupq_n_f32(0.0f);
+    const uint8x16_t  v_bw   = vld1q_u8(k_nf1_bit_weights16);
+
+    for (int b = 0; b < 4; ++b) {
+        const float *grp = y + 32 * b;
+        float32x4_t x0 = vld1q_f32(grp +  0), x1 = vld1q_f32(grp +  4);
+        float32x4_t x2 = vld1q_f32(grp +  8), x3 = vld1q_f32(grp + 12);
+        float32x4_t x4 = vld1q_f32(grp + 16), x5 = vld1q_f32(grp + 20);
+        float32x4_t x6 = vld1q_f32(grp + 24), x7 = vld1q_f32(grp + 28);
+
+        float32x4_t p04 = vfmaq_f32(vmulq_f32(x4, x4), x0, x0);
+        float32x4_t p15 = vfmaq_f32(vmulq_f32(x5, x5), x1, x1);
+        float32x4_t p26 = vfmaq_f32(vmulq_f32(x6, x6), x2, x2);
+        float32x4_t p37 = vfmaq_f32(vmulq_f32(x7, x7), x3, x3);
+        float32x4_t v4  = vaddq_f32(vaddq_f32(p04, p26), vaddq_f32(p15, p37));
+        float sq_sum = (vgetq_lane_f32(v4, 0) + vgetq_lane_f32(v4, 2)) +
+                       (vgetq_lane_f32(v4, 1) + vgetq_lane_f32(v4, 3));
+
+        float32x4_t a04 = vaddq_f32(vabsq_f32(x0), vabsq_f32(x4));
+        float32x4_t a15 = vaddq_f32(vabsq_f32(x1), vabsq_f32(x5));
+        float32x4_t a26 = vaddq_f32(vabsq_f32(x2), vabsq_f32(x6));
+        float32x4_t a37 = vaddq_f32(vabsq_f32(x3), vabsq_f32(x7));
+        float32x4_t a4  = vaddq_f32(vaddq_f32(a04, a26), vaddq_f32(a15, a37));
+        float l1_sum = (vgetq_lane_f32(a4, 0) + vgetq_lane_f32(a4, 2)) +
+                       (vgetq_lane_f32(a4, 1) + vgetq_lane_f32(a4, 3));
+
+        if (!(sq_sum > 0.0f) || !(l1_sum > 0.0f)) {
+            dst->half_scales[b][t] = 0u;
+            for (int sg = 0; sg < 4; ++sg) {
+                dst->codes[b][sg][byte_slot] = 0u;
+            }
+            continue;
+        }
+
+        float16x4_t h_vec = vcvt_f16_f32(vdupq_n_f32(sq_sum / l1_sum));
+        dst->half_scales[b][t] = vget_lane_u16(vreinterpret_u16_f16(h_vec), 0);
+
+        uint16x8_t m01 = vcombine_u16(vmovn_u32(vcgtq_f32(x0, v_zero)),
+                                      vmovn_u32(vcgtq_f32(x1, v_zero)));
+        uint16x8_t m23 = vcombine_u16(vmovn_u32(vcgtq_f32(x2, v_zero)),
+                                      vmovn_u32(vcgtq_f32(x3, v_zero)));
+        uint16x8_t m45 = vcombine_u16(vmovn_u32(vcgtq_f32(x4, v_zero)),
+                                      vmovn_u32(vcgtq_f32(x5, v_zero)));
+        uint16x8_t m67 = vcombine_u16(vmovn_u32(vcgtq_f32(x6, v_zero)),
+                                      vmovn_u32(vcgtq_f32(x7, v_zero)));
+        uint8x16_t p_lo = vandq_u8(vcombine_u8(vmovn_u16(m01), vmovn_u16(m23)), v_bw);
+        uint8x16_t p_hi = vandq_u8(vcombine_u8(vmovn_u16(m45), vmovn_u16(m67)), v_bw);
+        uint8x16_t s1   = vpaddq_u8(p_lo, p_hi);
+        uint8x16_t s2   = vpaddq_u8(s1, s1);
+        uint8x16_t s3   = vpaddq_u8(s2, s2);
+        uint32_t pk4 = vgetq_lane_u32(vreinterpretq_u32_u8(s3), 0);
+        dst->codes[b][0][byte_slot] = (uint8_t)(pk4 >>  0);
+        dst->codes[b][1][byte_slot] = (uint8_t)(pk4 >>  8);
+        dst->codes[b][2][byte_slot] = (uint8_t)(pk4 >> 16);
+        dst->codes[b][3][byte_slot] = (uint8_t)(pk4 >> 24);
     }
 }
 
@@ -154,6 +244,37 @@ static void pack_k_page64_slots_lutattn_neon(const float *restrict k_rows,
         }
         fwht128_neon(y);
         pack_nf2_k_token_neon(y, t, dst);
+    }
+}
+
+LUT_KV_TARGET_NEON
+static void pack_k_nf1_page64_slots_lutattn_neon(const float *restrict k_rows,
+                                                 int start_tok,
+                                                 int count,
+                                                 int zero_dst,
+                                                 const float *restrict mu_k,
+                                                 lut_k_nf1_page64_t *restrict dst) {
+    if (zero_dst) memset(dst, 0, sizeof(*dst));
+    if (count <= 0) return;
+    float sign[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+    lut_kv_hadamard_sign128(sign);
+
+    for (int idx = 0; idx < count; ++idx) {
+        const int t = start_tok + idx;
+        const float *row = k_rows + (size_t)idx * LUT_KV_D_HEAD;
+        float y[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+        if (mu_k) {
+            for (int i = 0; i < LUT_KV_D_HEAD; i += 4) {
+                float32x4_t x = vsubq_f32(vld1q_f32(row + i), vld1q_f32(mu_k + i));
+                vst1q_f32(y + i, vmulq_f32(x, vld1q_f32(sign + i)));
+            }
+        } else {
+            for (int i = 0; i < LUT_KV_D_HEAD; i += 4) {
+                vst1q_f32(y + i, vmulq_f32(vld1q_f32(row + i), vld1q_f32(sign + i)));
+            }
+        }
+        fwht128_neon(y);
+        pack_nf1_k_token_neon(y, t, dst);
     }
 }
 

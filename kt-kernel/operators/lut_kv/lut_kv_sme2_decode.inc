@@ -366,12 +366,24 @@ static int sme2_prepare_supertile_neon_idx28(const neon_page_source_t *src,
             int s = p - p0;
             int phys = src->table ? src->table[p] : p;
             int q = 0;
-            for (; q + 2 <= nq; q += 2) {
-                neon_score_page_2q_idx28(pq + q, src->k + phys,
-                                         scores_st[s][q], scores_st[s][q + 1]);
-            }
-            for (; q < nq; ++q) {
-                neon_score_page_idx28(pq + q, src->k + phys, scores_st[s][q]);
+            if (src->k_bits == LUT_KV_K_BITS_NF1) {
+                const lut_k_nf1_page64_t *kp1 = src->k_nf1 + phys;
+                for (; q + 2 <= nq; q += 2) {
+                    neon_score_page_2q_nf1_idx28(pq + q, kp1,
+                                                 scores_st[s][q], scores_st[s][q + 1]);
+                }
+                for (; q < nq; ++q) {
+                    neon_score_page_nf1_idx28(pq + q, kp1, scores_st[s][q]);
+                }
+            } else {
+                const lut_k_page64_t *kp2 = src->k + phys;
+                for (; q + 2 <= nq; q += 2) {
+                    neon_score_page_2q_idx28(pq + q, kp2,
+                                             scores_st[s][q], scores_st[s][q + 1]);
+                }
+                for (; q < nq; ++q) {
+                    neon_score_page_idx28(pq + q, kp2, scores_st[s][q]);
+                }
             }
         }
     }
@@ -687,9 +699,10 @@ static int decode_sme2(const lut_kv_cache_t *cache,
     double start = prof ? now_seconds() : 0.0;
     if (prof) memset(prof, 0, sizeof(*prof));
     const neon_page_source_t src = {
-        .k = cache->k_pages, .v = cache->v_pages, .k_sink = cache->k_sink,
-        .k_tail = cache->k_tail, .sink_len = cache->k_sink_len,
-        .packed_pages = cache->num_full_k_pages, .tokens = cache->l_kv
+        .k = cache->k_pages, .k_nf1 = cache->k_nf1_pages, .v = cache->v_pages,
+        .k_sink = cache->k_sink, .k_tail = cache->k_tail, .k_bits = cache->k_bits,
+        .sink_len = cache->k_sink_len, .packed_pages = cache->num_full_k_pages,
+        .tokens = cache->l_kv
     };
     int pages = 1 + (cache->l_kv - 1) / 64;
     for (int base = 0; base < n_q; base += LUT_KV_SME2_BATCH_Q) {
