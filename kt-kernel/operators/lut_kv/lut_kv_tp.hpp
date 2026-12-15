@@ -361,8 +361,14 @@ class LUT_KV_TP {
     }
     subpage_table_buf.assign((size_t)max_subpages, 0);
 
+    const char* dis_int = std::getenv("LUT_KV_DISABLE_INT");
+    use_int_nf2 = (!is_nf1) && !(dis_int != nullptr && dis_int[0] == '1');
+
     calibs.resize(total_heads);
     has_calib.assign(total_heads, 0);
+    head_k_frac.assign(total_heads, 11);
+    has_k_frac.assign(total_heads, 0);
+    k_frac_from_calib.assign(total_heads, 0);
     for (size_t i = 0; i < total_heads; ++i) {
       lut_kv_calib_init_identity(&calibs[i]);
     }
@@ -411,6 +417,8 @@ class LUT_KV_TP {
     if (!owns_kv_head(global_hk)) return;
     int lhk = global_hk - local_kv_head_start;
     size_t h_idx = head_index(layer_idx, lhk);
+    has_k_frac[h_idx] = 0;
+    k_frac_from_calib[h_idx] = 0;
     if (mu_k == nullptr) {
       lut_kv_calib_init_identity(&calibs[h_idx]);
       has_calib[h_idx] = 0;
@@ -434,6 +442,15 @@ class LUT_KV_TP {
 
       size_t h_idx = head_index(layer_idx, lhk);
       int rc = lut_kv_calibrate_lutattn(k_tmp.data(), n_tokens, calib_skip_tokens, &calibs[h_idx]);
+      if (rc == 0 && use_int_nf2) {
+        int kf = 11;
+        rc = lut_kv_calibrate_nf2_k_frac(k_tmp.data(), n_tokens, calib_skip_tokens, &calibs[h_idx], 1.5f, &kf);
+        if (rc == 0) {
+          head_k_frac[h_idx] = (int16_t)kf;
+          has_k_frac[h_idx] = 1;
+          k_frac_from_calib[h_idx] = 1;
+        }
+      }
       if (rc == 0) {
         has_calib[h_idx] = 1;
       } else {
@@ -451,9 +468,20 @@ class LUT_KV_TP {
     }
   }
 
-  void reset_layer(int layer_idx) { layer_kv_len[(size_t)layer_idx] = 0; }
+  void reset_layer(int layer_idx) {
+    layer_kv_len[(size_t)layer_idx] = 0;
+    for (int lhk = 0; lhk < local_kv_head_num; ++lhk) {
+      size_t h_idx = head_index(layer_idx, lhk);
+      if (!k_frac_from_calib[h_idx]) has_k_frac[h_idx] = 0;
+    }
+  }
 
-  void reset_all() { std::fill(layer_kv_len.begin(), layer_kv_len.end(), 0); }
+  void reset_all() {
+    std::fill(layer_kv_len.begin(), layer_kv_len.end(), 0);
+    for (size_t i = 0; i < has_k_frac.size(); ++i) {
+      if (!k_frac_from_calib[i]) has_k_frac[i] = 0;
+    }
+  }
 
   int get_layer_kv_len(int layer_idx) const { return layer_kv_len[(size_t)layer_idx]; }
 
@@ -490,7 +518,37 @@ class LUT_KV_TP {
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
     const int total_tasks = local_kv_head_num * n_spans;
 
-    auto pack_task = [this, layer_idx, k_in, v_in, page_table, kv_len_before, kv_len_after, sp_first, dtype](int tid) {
+    uint8_t stack_conv[256];
+    std::vector<uint8_t> heap_conv;
+    uint8_t* span_converted = stack_conv;
+    if (use_int_nf2 && total_tasks > 256) {
+      heap_conv.assign((size_t)total_tasks, 0);
+      span_converted = heap_conv.data();
+    }
+    uint16_t stack_peak[64] = {0};
+    std::vector<uint16_t> heap_peak;
+    uint16_t* head_peak_fp16 = stack_peak;
+    if (use_int_nf2 && local_kv_head_num > 64) {
+      heap_peak.assign((size_t)local_kv_head_num, 0);
+      head_peak_fp16 = heap_peak.data();
+    }
+    int scale_err = 0;
+    bool any_uninit_k_frac = false;
+    if (use_int_nf2) {
+      for (int lhk = 0; lhk < local_kv_head_num; ++lhk) {
+        size_t h_idx = head_index(layer_idx, lhk);
+        if (!has_k_frac[h_idx]) {
+          if (kv_len_before == 0) {
+            any_uninit_k_frac = true;
+          } else {
+            has_k_frac[h_idx] = 1;
+          }
+        }
+      }
+    }
+
+    auto pack_task = [this, layer_idx, k_in, v_in, page_table, kv_len_before, kv_len_after, sp_first, dtype,
+                      span_converted, head_peak_fp16, &scale_err](int tid) {
       const int span_idx = tid / local_kv_head_num;
       const int lhk = tid % local_kv_head_num;
       const int global_hk = local_kv_head_start + lhk;
@@ -512,6 +570,37 @@ class LUT_KV_TP {
       alignas(64) float page_buf[LUT_KV_PAGE_TOKENS * LUT_KV_D_HEAD];
       kt_lut_kv::gather_head_rows_to_f32(k_in, config.kv_head_num, global_hk, in_off, cnt, dtype, page_buf);
       pack_k_subpage_range(h_idx, phys_sp, page_buf, start_tok, cnt, cp);
+      if (use_int_nf2) {
+        if (has_k_frac[h_idx]) {
+          uint16_t local_pk = 0;
+          int crc = lut_kv_convert_k_page64_scales_range(
+              k_page_ptr(h_idx, phys_sp), start_tok, cnt, head_k_frac[h_idx], &local_pk);
+          if (__builtin_expect(crc == 0, 1)) {
+            span_converted[tid] = 1;
+          } else if (crc == 1) {
+            span_converted[tid] = 0;
+            uint16_t prev = __atomic_load_n(&head_peak_fp16[lhk], __ATOMIC_RELAXED);
+            while (local_pk > prev &&
+                   !__atomic_compare_exchange_n(&head_peak_fp16[lhk], &prev, local_pk, true,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            }
+          } else {
+            __atomic_store_n(&scale_err, 1, __ATOMIC_RELAXED);
+          }
+        } else {
+          span_converted[tid] = 0;
+          uint16_t local_pk = lut_kv_max_k_page64_fp16_scales_range(k_page_ptr(h_idx, phys_sp), start_tok, cnt);
+          if (local_pk >= 0x7c00u) {
+            __atomic_store_n(&scale_err, 1, __ATOMIC_RELAXED);
+          } else {
+            uint16_t prev = __atomic_load_n(&head_peak_fp16[lhk], __ATOMIC_RELAXED);
+            while (local_pk > prev &&
+                   !__atomic_compare_exchange_n(&head_peak_fp16[lhk], &prev, local_pk, true,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            }
+          }
+        }
+      }
 
       kt_lut_kv::gather_head_rows_to_f32(v_in, config.kv_head_num, global_hk, in_off, cnt, dtype, page_buf);
       lut_kv_pack_v_page64_range(page_buf, start_tok, cnt, 0, v_page_ptr(h_idx, phys_sp));
@@ -521,6 +610,103 @@ class LUT_KV_TP {
       subpool->do_work_stealing_job(total_tasks, pack_task);
     } else {
       for (int t = 0; t < total_tasks; ++t) pack_task(t);
+    }
+
+    if (use_int_nf2) {
+      if (scale_err) {
+        throw std::domain_error("LUT_KV_TP::append_kv: non-finite NF2 K scale");
+      }
+      if (any_uninit_k_frac) {
+        const float hr = (q_len >= 256) ? 1.5f : 2.0f;
+        for (int lhk = 0; lhk < local_kv_head_num; ++lhk) {
+          size_t h_idx = head_index(layer_idx, lhk);
+          if (!has_k_frac[h_idx]) {
+            int kf = lut_kv_choose_nf2_k_frac_from_fp16(head_peak_fp16[lhk], hr);
+            if (kf < -1) {
+              throw std::domain_error("LUT_KV_TP::append_kv: non-finite NF2 K scale during initial calibration");
+            }
+            head_k_frac[h_idx] = (int16_t)kf;
+            has_k_frac[h_idx] = 1;
+            head_peak_fp16[lhk] = 0;
+          }
+        }
+        auto init_conv_task = [this, layer_idx, page_table, kv_len_before, kv_len_after, sp_first,
+                               span_converted, head_peak_fp16, &scale_err](int tid) {
+          if (span_converted[tid]) return;
+          const int span_idx = tid / local_kv_head_num;
+          const int lhk = tid % local_kv_head_num;
+          if (head_peak_fp16[lhk] != 0) return;
+          const int sp = sp_first + span_idx;
+          const int seg_start = std::max(kv_len_before, sp * LUT_KV_PAGE_TOKENS);
+          const int seg_end = std::min(kv_len_after, (sp + 1) * LUT_KV_PAGE_TOKENS);
+          const int start_tok = seg_start - sp * LUT_KV_PAGE_TOKENS;
+          const int cnt = seg_end - seg_start;
+          const int lp = sp / subpages_per_page;
+          const int sub_off = sp % subpages_per_page;
+          const int phys_lp = page_table ? page_table[lp] : lp;
+          const int phys_sp = phys_lp * subpages_per_page + sub_off;
+          const size_t h_idx = head_index(layer_idx, lhk);
+          if (lut_kv_convert_k_page64_scales_range(k_page_ptr(h_idx, phys_sp), start_tok, cnt, head_k_frac[h_idx],
+                                                   nullptr) != 0) {
+            __atomic_store_n(&scale_err, 1, __ATOMIC_RELAXED);
+          } else {
+            span_converted[tid] = 1;
+          }
+        };
+        if (total_tasks > 1 && local_threads > 1) {
+          subpool->do_work_stealing_job(total_tasks, init_conv_task);
+        } else {
+          for (int t = 0; t < total_tasks; ++t) init_conv_task(t);
+        }
+        if (scale_err) {
+          throw std::domain_error("LUT_KV_TP::append_kv: initial NF2 fixed-scale conversion failed");
+        }
+      }
+
+      for (int lhk = 0; lhk < local_kv_head_num; ++lhk) {
+        if (__builtin_expect(head_peak_fp16[lhk] == 0, 1)) continue;
+        size_t h_idx = head_index(layer_idx, lhk);
+        int old_kf = head_k_frac[h_idx];
+        int new_kf = lut_kv_choose_nf2_k_frac_from_fp16(head_peak_fp16[lhk], 2.0f);
+        if (new_kf < -1) {
+          throw std::domain_error("LUT_KV_TP::append_kv: non-finite outlier NF2 K scale");
+        }
+        if (new_kf >= old_kf) new_kf = std::max(-1, old_kf - 1);
+        const int dk = old_kf - new_kf;
+        if (dk > 0) {
+          for (int sp = 0; sp * LUT_KV_PAGE_TOKENS < kv_len_before; ++sp) {
+            const int prev_cnt = std::min((int)LUT_KV_PAGE_TOKENS, kv_len_before - sp * LUT_KV_PAGE_TOKENS);
+            const int lp = sp / subpages_per_page;
+            const int sub_off = sp % subpages_per_page;
+            const int phys_lp = page_table ? page_table[lp] : lp;
+            const int phys_sp = phys_lp * subpages_per_page + sub_off;
+            lut_kv_rshift_k_page64_fixed_scales_range(k_page_ptr(h_idx, phys_sp), 0, prev_cnt, dk);
+          }
+        }
+        for (int span_idx = 0; span_idx < n_spans; ++span_idx) {
+          const int tid = span_idx * local_kv_head_num + lhk;
+          const int sp = sp_first + span_idx;
+          const int seg_start = std::max(kv_len_before, sp * LUT_KV_PAGE_TOKENS);
+          const int seg_end = std::min(kv_len_after, (sp + 1) * LUT_KV_PAGE_TOKENS);
+          const int start_tok = seg_start - sp * LUT_KV_PAGE_TOKENS;
+          const int cnt = seg_end - seg_start;
+          const int lp = sp / subpages_per_page;
+          const int sub_off = sp % subpages_per_page;
+          const int phys_lp = page_table ? page_table[lp] : lp;
+          const int phys_sp = phys_lp * subpages_per_page + sub_off;
+          if (span_converted[tid]) {
+            if (dk > 0) {
+              lut_kv_rshift_k_page64_fixed_scales_range(k_page_ptr(h_idx, phys_sp), start_tok, cnt, dk);
+            }
+          } else {
+            if (lut_kv_convert_k_page64_scales_range(k_page_ptr(h_idx, phys_sp), start_tok, cnt, new_kf, nullptr) !=
+                0) {
+              throw std::domain_error("LUT_KV_TP::append_kv: outlier NF2 fixed-scale conversion failed");
+            }
+          }
+        }
+        head_k_frac[h_idx] = (int16_t)new_kf;
+      }
     }
 
     layer_kv_len[(size_t)layer_idx] = kv_len_after;
@@ -582,8 +768,15 @@ class LUT_KV_TP {
     }
   }
 
-  void prepare_q_head(const lut_kv_calib_t* cp, const float* q_ptr, float scale, lut_kv_prepared_q_t* pq) const {
-    lut_kv_prepare_q_kbits(cp, q_ptr, scale, config.k_bits, pq);
+  void prepare_q_head(size_t h_idx, const lut_kv_calib_t* cp, const float* q_ptr, float scale,
+                      lut_kv_prepared_q_t* pq) const {
+    if (use_int_nf2) {
+      if (lut_kv_prepare_q_nf2_i32(cp, q_ptr, scale, head_k_frac[h_idx], pq) != 0) {
+        throw std::domain_error("LUT_KV_TP::prepare_q_head: non-finite or out-of-range query");
+      }
+    } else {
+      lut_kv_prepare_q_kbits(cp, q_ptr, scale, config.k_bits, pq);
+    }
   }
 
   void attend_paged_range(size_t h_idx, const int32_t* sp_table, const lut_kv_prepared_q_t* pq_arr, int n_q,
@@ -609,15 +802,17 @@ class LUT_KV_TP {
 
   const int32_t* prepare_subpage_table(const int32_t* page_table, int n_logical_pages, int n_subpages) {
     if (page_table == nullptr) return nullptr;
+    bool is_identity = true;
     for (int lp = 0; lp < n_logical_pages; ++lp) {
       const int phys_lp = resolve_phys_page(page_table, lp);
+      if (phys_lp != lp) is_identity = false;
       const int sp_base = lp * subpages_per_page;
       const int phys_sp_base = phys_lp * subpages_per_page;
       for (int s = 0; s < subpages_per_page && sp_base + s < n_subpages; ++s) {
         subpage_table_buf[(size_t)(sp_base + s)] = (int32_t)(phys_sp_base + s);
       }
     }
-    return subpage_table_buf.data();
+    return is_identity ? nullptr : subpage_table_buf.data();
   }
 
   // Restore exact uncentered natural-log LSE (`log sum exp(q·k*scale)`) when K was centered by `mu_k`.
@@ -752,7 +947,7 @@ class LUT_KV_TP {
             kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
             q_ptr = q_f32;
           }
-          prepare_q_head(cp, q_ptr, scale, &pq_base[g]);
+          prepare_q_head(h_idx, cp, q_ptr, scale, &pq_base[g]);
           lut_kv_partial_init(&parts[g]);
           lse_shifts[g] = (attn_lse != nullptr) ? q_mu_lse_shift(cp, q_ptr, scale) : 0.0f;
         }
@@ -807,7 +1002,7 @@ class LUT_KV_TP {
           kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
           q_ptr = q_f32;
         }
-        prepare_q_head(calib_ptr(h_idx), q_ptr, scale, &pq_decode[lhq]);
+        prepare_q_head(h_idx, calib_ptr(h_idx), q_ptr, scale, &pq_decode[lhq]);
       }
 
       subpool->do_work_stealing_job(
@@ -864,7 +1059,7 @@ class LUT_KV_TP {
             kt_lut_kv::load_row128_to_f32(q_in, (size_t)global_hq, dtype, q_f32);
             q_ptr = q_f32;
           }
-          prepare_q_head(cp, q_ptr, scale, &pq_decode[lhq]);
+          prepare_q_head(h_idx, cp, q_ptr, scale, &pq_decode[lhq]);
           lut_kv_partial_init(&local_parts[g]);
         }
 
@@ -1040,7 +1235,7 @@ class LUT_KV_TP {
             kt_lut_kv::load_row128_to_f32(q_in, row, dtype, q_f32);
             q_ptr = q_f32;
           }
-          prepare_q_head(cp, q_ptr, scale, &pq_arr[idx]);
+          prepare_q_head(h_idx, cp, q_ptr, scale, &pq_arr[idx]);
           lut_kv_partial_init(&parts[idx]);
           lse_shifts[idx] = (attn_lse != nullptr) ? q_mu_lse_shift(cp, q_ptr, scale) : 0.0f;
         }
@@ -1116,9 +1311,13 @@ class LUT_KV_TP {
   std::atomic<uint64_t> prof_groups_total{0};
   std::atomic<uint64_t> prof_groups_skipped{0};
 
+  bool use_int_nf2 = false;
   std::vector<int> layer_kv_len;
   std::vector<lut_kv_calib_t> calibs;
   std::vector<uint8_t> has_calib;
+  std::vector<int16_t> head_k_frac;
+  std::vector<uint8_t> has_k_frac;
+  std::vector<uint8_t> k_frac_from_calib;
 };
 
 #endif  // CPUINFER_OPERATOR_LUT_KV_TP_HPP

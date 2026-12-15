@@ -86,7 +86,10 @@ typedef struct {
  */
 typedef struct {
     uint8_t  codes[4][8][64];       /* [b=0..3 (G=32)][sg=0..7 (g=4)][even/odd interleaved 64B] */
-    uint16_t half_scales[4][64];    /* IEEE FP16 group IP scale per [b=0..3][t=0..63]           */
+    union {
+        uint16_t half_scales[4][64]; /* Default IEEE FP16 group IP scales */
+        int16_t  fixed_scales[4][64]; /* Only after lut_kv_cache_repack_qk_i32() */
+    };
 } lut_k_page64_t;
 
 /* 64-token NF1-IP (1-bit) quantized Key page: 1024B codes + 512B FP16 IP scales = 1536B (1.50 bpw).
@@ -128,6 +131,8 @@ typedef struct {
     int                 l_kv;        /* Total cached tokens                                      */
     int                 max_tokens;
     int                 residual_k;  /* K flush unit / FP16 residual window (default 128; 0=none)*/
+    int16_t             qk_i32;       /* Opt-in fixed point NF2 scales */
+    int16_t             k_frac;       /* h = fixed_scales[b][t] * 2^(-k_frac) */
 } lut_kv_cache_t;
 
 /* Optional runtime telemetry for BLASST pruning & timing breakdown. */
@@ -234,6 +239,15 @@ int lut_kv_cache_build(lut_kv_cache_t * LUT_KV_RESTRICT cache,
                        int n_tokens,
                        int v_mse_scale_search);
 
+/* Experimental, standalone NF2 only. Convert a built cache's FP16 scales in place.
+ * O(L), once per KV head, outside decode. The next cache_build restores FP16.
+ * Do not append FP16 pages or use ordinary lut_kv_prepare_q with converted pages.
+ * Enables fixed-point QK scoring AND all-integer Online-Softmax denominator +
+ * exponent-bucketed PV accumulation on Exact NF2 decode / paged ranges (4Q tiles
+ * dispatch to NEON or AVX-512; remaining queries fall back to the C11 integer
+ * reference). Returns -1 for invalid or already converted data. */
+int lut_kv_cache_repack_qk_i32(lut_kv_cache_t *cache);
+
 /* Physical compressed footprint in bytes, and pure steady-state quantized format bitwidth
  * (`bpw`, strictly excluding head FP16 sink `S` and tail FP16 residual `R`: `3.375 bpw`).
  */
@@ -301,8 +315,17 @@ typedef struct {
     float   lut_scale_idx28[4];
     float   q_mu_idx28;
     float   q_mu_log2;
-    uint8_t _pad[40];
+    int16_t qk_i32_w[4];           /* Query multipliers for converted NF2 pages */
+    int32_t qk_i32_shift;          /* Positive shared fractional bits, or 0 for FP16 pages */
+    uint8_t _pad[28];
 } lut_kv_prepared_q_t;
+
+/* Prepare one query for the corresponding cache, including its scale encoding.
+ * Use this instead of lut_kv_prepare_q for a repacked cache's paged ranges. */
+int lut_kv_prepare_q_from_cache(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
+                               const float * LUT_KV_RESTRICT q_row,
+                               float scale,
+                               lut_kv_prepared_q_t * LUT_KV_RESTRICT pq);
 
 /* Unnormalized Online-Softmax partial state (base-2 log space) for Split-KV / Chunk merge. */
 typedef struct {
@@ -310,6 +333,34 @@ typedef struct {
     float row_max;      /* Running max in base-2 log space (-INFINITY when empty) */
     float denominator;  /* Running sum of 2^(s - row_max)                         */
 } lut_kv_partial_t;
+
+/* All-integer Split-KV partial state for repacked NF2 caches (`cache->qk_i32 == 1`).
+ * `acc` (Q22 + `acc_exp[b]`) and `denominator` (Q36 + `den_exp`) stay in 64-bit
+ * fixed-point with shared power-of-two exponents until `lut_kv_i32_finalize`. */
+typedef struct {
+    int64_t acc[LUT_KV_D_HEAD];
+    int64_t denominator;
+    int     acc_exp[4];
+    int     den_exp;
+    int     pages;
+} lut_kv_i32_partial_t;
+
+/* Stream a contiguous range `[p_start, p_end)` of full quantized NF2 pages for
+ * four sibling queries (`pq[0..3]` prepared via `lut_kv_prepare_q_from_cache`)
+ * with zero floating-point operations in the page loop (BLASST disabled).
+ * Dispatches to AVX-512, NEON+DotProd, or C11 scalar integer reference. */
+int lut_kv_attention_i32_4q_range(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
+                                  const lut_kv_prepared_q_t pq[4],
+                                  int p_start,
+                                  int p_end,
+                                  lut_kv_i32_partial_t parts[4]);
+
+/* Merge `n_parts` integer Split-KV partials of one query in `int64_t` and
+ * perform the single final FP32 normalization into `out[128]`. Total tokens
+ * across merged partials must not exceed `INT32_MAX / 144`. */
+int lut_kv_i32_finalize(const lut_kv_i32_partial_t * LUT_KV_RESTRICT parts,
+                        int n_parts,
+                        float out[LUT_KV_D_HEAD]);
 
 /* Pack `count` (`1..64`) raw post-RoPE K rows into a single 64-token NF2-IP Key page (`dst`).
  * `skip_prefix` (`0..count`): optional prefix tokens left zeroed in page 0.
@@ -384,6 +435,47 @@ void lut_kv_prepare_q_kbits(const lut_kv_calib_t * LUT_KV_RESTRICT calib,
                             float scale,
                             int k_bits,
                             lut_kv_prepared_q_t * LUT_KV_RESTRICT pq_out);
+
+/* Streaming NF2 fixed-point K-scale primitives (`fixed_scales[b][t] = round(h * 2^k_frac)`):
+ *   - `lut_kv_choose_nf2_k_frac_from_fp16`: select `k_frac` in `[-1, 14]` so
+ *     `fp16_to_f32(peak_fp16) * headroom * 2^k_frac <= 32767` (returns `< -1` on Inf/NaN).
+ *   - `lut_kv_calibrate_nf2_k_frac`: pack calibration K rows in 64-token chunks and select
+ *     `k_frac` with multiplicative `headroom` (e.g. `1.5f`).
+ *   - `lut_kv_max_k_page64_fp16_scales_range`: maximum magnitude FP16 bit pattern (`h & 0x7fffu`)
+ *     across `b = 0..3`, `t in [start_tok .. start_tok + count)`.
+ *   - `lut_kv_convert_k_page64_scales_range`: convert `half_scales[b][start_tok .. +count)`
+ *     in-place to `fixed_scales` at `k_frac`. Returns `0` on success, `1` (without mutating
+ *     `dst`) if any entry rounds above `32767` (writing peak FP16 bits to `*peak_fp16_out` if
+ *     non-NULL), or `-1` on invalid arguments / non-finite FP16.
+ *   - `lut_kv_rshift_k_page64_fixed_scales_range`: round-to-nearest-even right-shift already
+ *     converted `fixed_scales[b][start_tok .. +count)` in-place by `dk > 0` bits.
+ *   - `lut_kv_prepare_q_nf2_i32`: prepare an NF2 query together with `qk_i32_w[4]` and
+ *     `qk_i32_shift` for pages converted at `k_frac`.
+ */
+int      lut_kv_choose_nf2_k_frac_from_fp16(uint16_t peak_fp16, float headroom);
+int      lut_kv_calibrate_nf2_k_frac(const float * LUT_KV_RESTRICT k_calib,
+                                     int n_k_tokens,
+                                     int calib_skip_tokens,
+                                     const lut_kv_calib_t * LUT_KV_RESTRICT calib,
+                                     float headroom,
+                                     int * LUT_KV_RESTRICT k_frac_out);
+uint16_t lut_kv_max_k_page64_fp16_scales_range(const lut_k_page64_t * LUT_KV_RESTRICT page,
+                                               int start_tok,
+                                               int count);
+int      lut_kv_convert_k_page64_scales_range(lut_k_page64_t * LUT_KV_RESTRICT dst,
+                                              int start_tok,
+                                              int count,
+                                              int k_frac,
+                                              uint16_t * LUT_KV_RESTRICT peak_fp16_out);
+int      lut_kv_rshift_k_page64_fixed_scales_range(lut_k_page64_t * LUT_KV_RESTRICT dst,
+                                                   int start_tok,
+                                                   int count,
+                                                   int dk);
+int      lut_kv_prepare_q_nf2_i32(const lut_kv_calib_t * LUT_KV_RESTRICT calib,
+                                  const float * LUT_KV_RESTRICT q_row,
+                                  float scale,
+                                  int k_frac,
+                                  lut_kv_prepared_q_t * LUT_KV_RESTRICT pq_out);
 
 /* Initialize an empty partial accumulator (`row_max = -INFINITY`, `denominator = 0`, `acc = 0`). */
 void lut_kv_partial_init(lut_kv_partial_t * LUT_KV_RESTRICT part);

@@ -23,6 +23,7 @@
 #include "lut_kv_attention.h"
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1052,6 +1053,39 @@ int lut_kv_cache_build(lut_kv_cache_t * restrict cache,
     cache->k_tail_len       = tail_k_tokens;
     cache->v_tail_len       = n_tokens % LUT_KV_PAGE_TOKENS;
     cache->l_kv             = n_tokens;
+    cache->qk_i32           = 0;
+    cache->k_frac           = 0;
+    return 0;
+}
+
+int lut_kv_cache_repack_qk_i32(lut_kv_cache_t *cache) {
+    if (!cache || cache->k_bits != LUT_KV_K_BITS_NF2 || !cache->k_pages ||
+        cache->qk_i32 || cache->num_full_k_pages <= 0) return -1;
+
+    /* Nonnegative binary16 bit patterns have the same order as their values.
+     * Check the entire head before mutating any page. No per-token exponents. */
+    uint16_t peak = 0;
+    for (int p = 0; p < cache->num_full_k_pages; ++p) {
+        const lut_k_page64_t *page = &cache->k_pages[p];
+        for (int b = 0; b < 4; ++b)
+            for (int t = 0; t < 64; ++t)
+                if (page->half_scales[b][t] > peak) peak = page->half_scales[b][t];
+    }
+    if (peak >= 0x7c00u) return -1;
+    int e = 0;
+    frexpf(fp16_bits_to_fp32(peak), &e);
+    const float gain = ldexpf(1.0f, 15 - e);
+    for (int p = 0; p < cache->num_full_k_pages; ++p) {
+        lut_k_page64_t *page = &cache->k_pages[p];
+        for (int b = 0; b < 4; ++b) {
+            for (int t = 0; t < 64; ++t) {
+                float h = fp16_bits_to_fp32(page->half_scales[b][t]);
+                page->fixed_scales[b][t] = (int16_t)nearbyintf(h * gain);
+            }
+        }
+    }
+    cache->k_frac = 15 - e;
+    cache->qk_i32 = 1;
     return 0;
 }
 
@@ -1353,6 +1387,7 @@ static void prepare_query_lut_raw(const float * restrict mu_k,
                                   const float * restrict q_row,
                                   float scale,
                                   prepared_q_t * restrict pq) {
+    pq->qk_i32_shift = 0;
     if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR) {
 #if LUT_KV_AVX512_BUILD
         if (lut_kv_has_avx512()) {
@@ -1374,6 +1409,7 @@ static void prepare_query_lut_nf1_raw(const float * restrict mu_k,
                                       const float * restrict q_row,
                                       float scale,
                                       prepared_q_t * restrict pq) {
+    pq->qk_i32_shift = 0;
     if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR) {
 #if LUT_KV_AVX512_BUILD
         if (lut_kv_has_avx512()) {
@@ -1390,16 +1426,50 @@ static void prepare_query_lut_nf1_raw(const float * restrict mu_k,
     prepare_query_lut_nf1_raw_scalar(mu_k, has_calib, q_row, scale, pq);
 }
 
-static void prepare_query_lut(const lut_kv_cache_t * restrict cache,
-                              const float * restrict q_row,
-                              float scale,
-                              prepared_q_t * restrict pq) {
+/* H = round(h * 2^k_frac), W = round(lut_scale_idx28 * 2^(15+F-k_frac)).
+ * Thus mulhrs(H,W) has F fractional bits, common to all groups and tokens
+ * of this query. Bound the shift to keep the rounding bias in int32. */
+static int prepare_i32_scales(int k_frac, prepared_q_t *pq) {
+    float peak = 0.0f;
+    for (int b = 0; b < 4; ++b) {
+        const float x = fabsf(pq->lut_scale_idx28[b]);
+        if (!isfinite(x)) return -1;
+        if (x > peak) peak = x;
+    }
+    int e = 0;
+    frexpf(peak, &e);
+    int f = (peak == 0.0f || k_frac - e > 24) ? 24 : k_frac - e;
+    if (f < 1) return -1;
+    float gain = ldexpf(1.0f, f + 15 - k_frac);
+    if (nearbyintf(peak * gain) > 32767.0f) {
+        if (--f < 1) return -1;
+        gain *= 0.5f;
+    }
+    for (int b = 0; b < 4; ++b)
+        pq->qk_i32_w[b] = (int16_t)nearbyintf(pq->lut_scale_idx28[b] * gain);
+    pq->qk_i32_shift = f;
+    return 0;
+}
+
+static int prepare_query_lut(const lut_kv_cache_t * restrict cache,
+                             const float * restrict q_row,
+                             float scale,
+                             prepared_q_t * restrict pq) {
     const float *mu_ptr = cache->has_calib ? cache->mu_k : NULL;
     if (cache->k_bits == LUT_KV_K_BITS_NF1) {
         prepare_query_lut_nf1_raw(mu_ptr, cache->has_calib, q_row, scale, pq);
     } else {
         prepare_query_lut_raw(mu_ptr, cache->has_calib, q_row, scale, pq);
+        if (cache->qk_i32) return prepare_i32_scales(cache->k_frac, pq);
     }
+    return 0;
+}
+
+int lut_kv_prepare_q_from_cache(const lut_kv_cache_t * restrict cache,
+                               const float * restrict q_row, float scale,
+                               prepared_q_t * restrict pq) {
+    if (!cache || !q_row || !pq) return -1;
+    return prepare_query_lut(cache, q_row, scale, pq);
 }
 
 /* ========================================================================== *
@@ -1582,7 +1652,10 @@ static void score_k_page_nf2_scalar(const prepared_q_t * restrict pq,
                                     int page_cnt,
                                     int16_t scores[64]) {
     float f_scores[64];
-    for (int t = 0; t < page_cnt; ++t) f_scores[t] = 0.0f;
+    int32_t i_scores[64];
+    const int f = pq->qk_i32_shift;
+    if (f) memset(i_scores, 0, sizeof(i_scores));
+    else memset(f_scores, 0, sizeof(f_scores));
     for (int b = 0; b < 4; ++b) {
         float ls = pq->lut_scale_idx28[b];
         for (int t = 0; t < page_cnt; ++t) {
@@ -1594,12 +1667,25 @@ static void score_k_page_nf2_scalar(const prepared_q_t * restrict pq,
                 uint8_t u1 = pq->lut_u8[b][2 * sg + 1][(pk >> 4) & 0x0Fu];
                 sum_u += (int)u0 + (int)u1;
             }
-            float hs = fp16_bits_to_fp32(kp->half_scales[b][t]);
-            f_scores[t] = accumulate_k_score(f_scores[t], sum_u - 1008, hs * ls);
+            if (f) {
+                /* Signed rounding multiply-high, matching SQRDMULH / VPMULHRSW.
+                 * abs(sum_i z_i*M_i) <= 4*1008*32767 < 2^27. */
+                int32_t m = (kp->fixed_scales[b][t] * pq->qk_i32_w[b] + 16384) >> 15;
+                i_scores[t] += (sum_u - 1008) * m;
+            } else {
+                float hs = fp16_bits_to_fp32(kp->half_scales[b][t]);
+                f_scores[t] = accumulate_k_score(f_scores[t], sum_u - 1008, hs * ls);
+            }
         }
     }
     for (int t = 0; t < page_cnt; ++t) {
-        scores[t] = float_idx28_to_i16_sat(f_scores[t]);
+        if (f) {
+            const int32_t a = i_scores[t];
+            const int32_t bias = (1 << (f - 1)) - 1 + ((a >> f) & 1);
+            scores[t] = sat_active_idx28_i16((a + bias) >> f);
+        } else {
+            scores[t] = float_idx28_to_i16_sat(f_scores[t]);
+        }
     }
 }
 
@@ -1643,7 +1729,7 @@ int lut_kv_qk_decode_scalar(const lut_kv_cache_t * restrict cache,
 
     for (int qi = 0; qi < n_q; ++qi) {
         prepared_q_t pq;
-        prepare_query_lut(cache, q_in + (size_t)qi * LUT_KV_D_HEAD, scale, &pq);
+        if (prepare_query_lut(cache, q_in + (size_t)qi * LUT_KV_D_HEAD, scale, &pq)) return -1;
         int16_t *q_scores = scores_idx28_out + (size_t)qi * q_stride;
 
         for (int p = 0; p < total_pages; ++p) {
@@ -1703,7 +1789,7 @@ int lut_kv_attention_decode_scalar(const lut_kv_cache_t * restrict cache,
 
     for (int qi = 0; qi < n_q; ++qi) {
         prepared_q_t pq;
-        prepare_query_lut(cache, q_in + (size_t)qi * LUT_KV_D_HEAD, scale, &pq);
+        if (prepare_query_lut(cache, q_in + (size_t)qi * LUT_KV_D_HEAD, scale, &pq)) return -1;
 
         int     has_max     = 0;
         int16_t row_max_i16 = 0;
@@ -1814,6 +1900,8 @@ int lut_kv_attention_decode_scalar(const lut_kv_cache_t * restrict cache,
 #endif
 #endif
 
+#include "lut_kv_i32_decode.inc"
+
 int lut_kv_attention_decode(const lut_kv_cache_t * restrict cache,
                             const float * restrict q_in,
                             int n_q,
@@ -1825,13 +1913,22 @@ int lut_kv_attention_decode(const lut_kv_cache_t * restrict cache,
     float tau_log2 = lut_kv_blasst_log2_thresh(blasst_threshold_scale_factor, cache->l_kv);
     if (isnan(tau_log2)) return -1;
     init_static_tables();
+    if (cache->qk_i32 && blasst_threshold_scale_factor == 0.0f && prof == NULL &&
+        cache->k_bits == LUT_KV_K_BITS_NF2 &&
+        cache->k_sink_len == 0 && cache->k_tail_len == 0) {
+        if (decode_i32_allint_cache(cache, q_in, n_q, scale, out) == 0) {
+            return 0;
+        }
+    }
 #if LUT_KV_AVX512_BUILD
     if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
         return lut_kv_attention_decode_avx512_impl(
             cache, q_in, n_q, scale, tau_log2, out, prof);
     }
 #elif LUT_KV_NEON_BUILD
-    switch (resolve_active_backend_for_call(n_q, 1 + (cache->l_kv - 1) / 64, tau_log2)) {
+    int active = resolve_active_backend_for_call(n_q, 1 + (cache->l_kv - 1) / 64, tau_log2);
+    if (cache->qk_i32 && active != LUT_KV_BACKEND_SCALAR) active = LUT_KV_BACKEND_ARMV8_NEON;
+    switch (active) {
 #if LUT_KV_SME2_BUILD
         case LUT_KV_BACKEND_SME2:
             return decode_sme2(cache, q_in, n_q, scale, tau_log2, out, prof);
@@ -2103,6 +2200,163 @@ void lut_kv_prepare_q_kbits(const lut_kv_calib_t * restrict calib,
     }
 }
 
+int lut_kv_choose_nf2_k_frac_from_fp16(uint16_t peak_fp16, float headroom) {
+    uint16_t mag = (uint16_t)(peak_fp16 & 0x7fffu);
+    if (mag >= 0x7c00u) return -999;
+    float h_val = fp16_bits_to_fp32(mag);
+    float mult = (isfinite(headroom) && headroom > 1.0f) ? headroom : 1.0f;
+    float target = h_val * mult;
+    if (!(target > 0.0f)) return 11;
+    if (target > 65504.0f) target = 65504.0f;
+    int e = 0;
+    frexpf(target, &e);
+    int kf = 15 - e;
+    if (kf > 14) kf = 14;
+    if (kf < -1) kf = -1;
+    while (kf > -1 && nearbyintf(target * ldexpf(1.0f, kf)) > 32767.0f) {
+        --kf;
+    }
+    return kf;
+}
+
+uint16_t lut_kv_max_k_page64_fp16_scales_range(const lut_k_page64_t * restrict page,
+                                               int start_tok,
+                                               int count) {
+    if (!page || start_tok < 0 || count <= 0 || start_tok + count > LUT_KV_PAGE_TOKENS) return 0u;
+    uint16_t peak = 0u;
+    for (int b = 0; b < 4; ++b) {
+        const uint16_t *hs = page->half_scales[b] + start_tok;
+        for (int i = 0; i < count; ++i) {
+            uint16_t m = (uint16_t)(hs[i] & 0x7fffu);
+            if (m > peak) peak = m;
+        }
+    }
+    return peak;
+}
+
+int lut_kv_calibrate_nf2_k_frac(const float * restrict k_calib,
+                                int n_k_tokens,
+                                int calib_skip_tokens,
+                                const lut_kv_calib_t * restrict calib,
+                                float headroom,
+                                int * restrict k_frac_out) {
+    if (!k_calib || !k_frac_out || n_k_tokens <= 0 || calib_skip_tokens < 0) return -1;
+    init_static_tables();
+    int start_t = (n_k_tokens > calib_skip_tokens) ? calib_skip_tokens : 0;
+    const float *mu_ptr = calib ? calib->mu_k : NULL;
+    lut_k_page64_t tmp_page __attribute__((aligned(64)));
+    uint16_t peak = 0u;
+    for (int base = start_t; base < n_k_tokens; base += LUT_KV_PAGE_TOKENS) {
+        int cnt = (n_k_tokens - base < LUT_KV_PAGE_TOKENS) ? (n_k_tokens - base) : LUT_KV_PAGE_TOKENS;
+        pack_k_page64_slots(k_calib + (size_t)base * LUT_KV_D_HEAD, 0, cnt, 0, mu_ptr, &tmp_page);
+        uint16_t p_max = lut_kv_max_k_page64_fp16_scales_range(&tmp_page, 0, cnt);
+        if (p_max > peak) peak = p_max;
+    }
+    int kf = lut_kv_choose_nf2_k_frac_from_fp16(peak, headroom);
+    if (kf < -1) return -1;
+    *k_frac_out = kf;
+    return 0;
+}
+
+#if LUT_KV_AVX512_BUILD
+LUT_KV_TARGET_AVX512
+static void convert_k_page64_scales_full_avx512(lut_k_page64_t * restrict dst, float gain) {
+    const __m512 v_gain = _mm512_set1_ps(gain);
+    for (int b = 0; b < 4; ++b) {
+        for (int t = 0; t < 64; t += 16) {
+            __m256i vh = _mm256_loadu_si256((const __m256i *)&dst->half_scales[b][t]);
+            __m512  vf = _mm512_mul_ps(_mm512_cvtph_ps(vh), v_gain);
+            __m512i vi = _mm512_cvt_roundps_epi32(vf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            _mm256_storeu_si256((__m256i *)&dst->fixed_scales[b][t], _mm512_cvtsepi32_epi16(vi));
+        }
+    }
+    _mm256_zeroupper();
+}
+#elif LUT_KV_NEON_BUILD
+LUT_KV_TARGET_NEON
+static void convert_k_page64_scales_full_neon(lut_k_page64_t * restrict dst, float gain) {
+    for (int b = 0; b < 4; ++b) {
+        for (int t = 0; t < 64; t += 8) {
+            float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(&dst->half_scales[b][t]));
+            int32x4_t lo = vcvtnq_s32_f32(vmulq_n_f32(vcvt_f32_f16(vget_low_f16(vh)), gain));
+            int32x4_t hi = vcvtnq_s32_f32(vmulq_n_f32(vcvt_f32_f16(vget_high_f16(vh)), gain));
+            vst1q_s16(&dst->fixed_scales[b][t], vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)));
+        }
+    }
+}
+#endif
+
+int lut_kv_convert_k_page64_scales_range(lut_k_page64_t * restrict dst,
+                                         int start_tok,
+                                         int count,
+                                         int k_frac,
+                                         uint16_t * restrict peak_fp16_out) {
+    if (!dst || start_tok < 0 || count <= 0 || start_tok + count > LUT_KV_PAGE_TOKENS ||
+        k_frac < -1 || k_frac > 14) {
+        return -1;
+    }
+    uint16_t peak = lut_kv_max_k_page64_fp16_scales_range(dst, start_tok, count);
+    if (peak_fp16_out) *peak_fp16_out = peak;
+    if (peak >= 0x7c00u) return -1;
+    const float gain = ldexpf(1.0f, k_frac);
+    if (nearbyintf(fp16_bits_to_fp32(peak) * gain) > 32767.0f) {
+        return 1;
+    }
+#if LUT_KV_AVX512_BUILD
+    if (start_tok == 0 && count == LUT_KV_PAGE_TOKENS &&
+        get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
+        convert_k_page64_scales_full_avx512(dst, gain);
+        return 0;
+    }
+#elif LUT_KV_NEON_BUILD
+    if (start_tok == 0 && count == LUT_KV_PAGE_TOKENS &&
+        get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_neon_dotprod()) {
+        convert_k_page64_scales_full_neon(dst, gain);
+        return 0;
+    }
+#endif
+    for (int b = 0; b < 4; ++b) {
+        for (int t = start_tok; t < start_tok + count; ++t) {
+            float h = fp16_bits_to_fp32(dst->half_scales[b][t]);
+            dst->fixed_scales[b][t] = (int16_t)nearbyintf(h * gain);
+        }
+    }
+    return 0;
+}
+
+int lut_kv_rshift_k_page64_fixed_scales_range(lut_k_page64_t * restrict dst,
+                                              int start_tok,
+                                              int count,
+                                              int dk) {
+    if (!dst || start_tok < 0 || count <= 0 || start_tok + count > LUT_KV_PAGE_TOKENS || dk <= 0) {
+        return -1;
+    }
+    for (int b = 0; b < 4; ++b) {
+        int16_t *fs = dst->fixed_scales[b] + start_tok;
+        if (dk >= 16) {
+            memset(fs, 0, (size_t)count * sizeof(int16_t));
+        } else {
+            const int32_t half_m1 = (1 << (dk - 1)) - 1;
+            for (int i = 0; i < count; ++i) {
+                int32_t x = fs[i];
+                int32_t bias = half_m1 + ((x >> dk) & 1);
+                fs[i] = (int16_t)((x + bias) >> dk);
+            }
+        }
+    }
+    return 0;
+}
+
+int lut_kv_prepare_q_nf2_i32(const lut_kv_calib_t * restrict calib,
+                             const float * restrict q_row,
+                             float scale,
+                             int k_frac,
+                             lut_kv_prepared_q_t * restrict pq_out) {
+    if (!q_row || !pq_out || k_frac < -1 || k_frac > 14) return -1;
+    prepare_query_lut_raw(calib ? calib->mu_k : NULL, calib != NULL, q_row, scale, pq_out);
+    return prepare_i32_scales(k_frac, pq_out);
+}
+
 void lut_kv_partial_init(lut_kv_partial_t * restrict part) {
     if (!part) return;
     memset(part->acc, 0, sizeof(part->acc));
@@ -2283,6 +2537,62 @@ static void decode_query_paged_full_nf1_scalar(const lut_k_nf1_page64_t * restri
     part->denominator = denominator;
 }
 
+static void paged_range_dispatch_fp_pv(const lut_k_page64_t * restrict k_pool,
+                                       const lut_v_page64_t * restrict v_pool,
+                                       const int32_t * restrict page_table,
+                                       const float * restrict k_sink,
+                                       int k_sink_len,
+                                       const lut_kv_prepared_q_t * restrict pq_arr,
+                                       int n_q,
+                                       int p_start,
+                                       int p_end,
+                                       int total_tokens,
+                                       float tau_log2,
+                                       int fixed,
+                                       lut_kv_partial_t * restrict parts,
+                                       lut_kv_profile_t * restrict prof) {
+    (void)fixed;
+    if (p_start >= p_end) return;
+#if LUT_KV_AVX512_BUILD
+    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
+        decode_paged_full_avx512_impl(k_pool, v_pool, page_table, k_sink, k_sink_len,
+                                      pq_arr, n_q, p_start, p_end, total_tokens, tau_log2, parts, prof);
+        return;
+    }
+#elif LUT_KV_NEON_BUILD
+    {
+        int active = resolve_active_backend_for_call(n_q, p_end - p_start, tau_log2);
+        if (fixed && active != LUT_KV_BACKEND_SCALAR) active = LUT_KV_BACKEND_ARMV8_NEON;
+        const neon_page_source_t source = {
+            .k = k_pool, .k_nf1 = NULL, .v = v_pool, .table = page_table,
+            .k_sink = k_sink, .k_bits = LUT_KV_K_BITS_NF2, .sink_len = k_sink_len,
+            .packed_pages = p_end, .tokens = total_tokens
+        };
+#if LUT_KV_SME2_BUILD
+        if (active == LUT_KV_BACKEND_SME2) {
+            sme2_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
+            return;
+        }
+#endif
+#if LUT_KV_I8MM_BUILD
+        if (active == LUT_KV_BACKEND_ARMV86_I8MM) {
+            i8mm_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
+            return;
+        }
+#endif
+        if (active == LUT_KV_BACKEND_ARMV8_NEON) {
+            neon_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
+            return;
+        }
+    }
+#endif
+    for (int qi = 0; qi < n_q; ++qi) {
+        decode_query_paged_full_scalar(k_pool, v_pool, page_table, k_sink, k_sink_len,
+                                       &pq_arr[qi], p_start, p_end, total_tokens, tau_log2,
+                                       &parts[qi], prof);
+    }
+}
+
 int lut_kv_attention_paged_range(const lut_k_page64_t * restrict k_pool,
                                  const lut_v_page64_t * restrict v_pool,
                                  const int32_t * restrict page_table,
@@ -2307,43 +2617,52 @@ int lut_kv_attention_paged_range(const lut_k_page64_t * restrict k_pool,
     }
     if (p_start >= p_end) return 0;
     init_static_tables();
+    const int fixed = pq_arr[0].qk_i32_shift != 0;
+    for (int q = 0; q < n_q; ++q) {
+        int shift = pq_arr[q].qk_i32_shift;
+        if (shift < 0 || shift > 24 || (shift != 0) != fixed) return -1;
+    }
+    int can_allint = 0;
+    if (fixed && prof == NULL) {
+        if ((n_q % 4 == 0) && !(tau_log2 > -100000.0f)) {
+            can_allint = 1;
+        }
 #if LUT_KV_AVX512_BUILD
-    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
-        decode_paged_full_avx512_impl(k_pool, v_pool, page_table, k_sink, k_sink_len,
-                                      pq_arr, n_q, p_start, p_end, total_tokens, tau_log2, parts, prof);
-        return 0;
-    }
+        if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
+            can_allint = 1;
+        }
 #elif LUT_KV_NEON_BUILD
-    {
-        int active = resolve_active_backend_for_call(n_q, p_end - p_start, tau_log2);
-        const neon_page_source_t source = {
-            .k = k_pool, .k_nf1 = NULL, .v = v_pool, .table = page_table,
-            .k_sink = k_sink, .k_bits = LUT_KV_K_BITS_NF2, .sink_len = k_sink_len,
-            .packed_pages = p_end, .tokens = total_tokens
-        };
-#if LUT_KV_SME2_BUILD
-        if (active == LUT_KV_BACKEND_SME2) {
-            sme2_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
-            return 0;
+        if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_neon_dotprod()) {
+            can_allint = 1;
         }
 #endif
-#if LUT_KV_I8MM_BUILD
-        if (active == LUT_KV_BACKEND_ARMV86_I8MM) {
-            i8mm_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
-            return 0;
+    }
+    if (can_allint) {
+        int first_full = (p_start == 0 && k_sink != NULL && k_sink_len > 0) ? 1 : p_start;
+        int full_end   = p_end;
+        if (total_tokens > 0) {
+            int full_lim = total_tokens / LUT_KV_PAGE_TOKENS;
+            if (full_end > full_lim) full_end = full_lim;
         }
-#endif
-        if (active == LUT_KV_BACKEND_ARMV8_NEON) {
-            neon_page_range(&source, pq_arr, n_q, p_start, p_end, tau_log2, parts, prof);
+        if (first_full + 2 <= full_end && (full_end - first_full) <= LUT_KV_I32_MAX_PAGES) {
+            if (p_start < first_full) {
+                paged_range_dispatch_fp_pv(k_pool, v_pool, page_table, k_sink, k_sink_len,
+                                           pq_arr, n_q, p_start, first_full, total_tokens,
+                                           tau_log2, fixed, parts, NULL);
+            }
+            i32_paged_range_tiles(k_pool, v_pool, page_table, pq_arr, n_q,
+                                  first_full, full_end, tau_log2, parts);
+            if (full_end < p_end) {
+                paged_range_dispatch_fp_pv(k_pool, v_pool, page_table, k_sink, k_sink_len,
+                                           pq_arr, n_q, full_end, p_end, total_tokens,
+                                           tau_log2, fixed, parts, NULL);
+            }
             return 0;
         }
     }
-#endif
-    for (int qi = 0; qi < n_q; ++qi) {
-        decode_query_paged_full_scalar(k_pool, v_pool, page_table, k_sink, k_sink_len,
-                                       &pq_arr[qi], p_start, p_end, total_tokens, tau_log2,
-                                       &parts[qi], prof);
-    }
+    paged_range_dispatch_fp_pv(k_pool, v_pool, page_table, k_sink, k_sink_len,
+                               pq_arr, n_q, p_start, p_end, total_tokens,
+                               tau_log2, fixed, parts, prof);
     return 0;
 }
 
