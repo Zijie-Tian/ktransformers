@@ -1380,6 +1380,7 @@ static void prepare_query_lut_raw(const float * restrict mu_k,
                                   float scale,
                                   prepared_q_t * restrict pq) {
     pq->qk_i32_shift = 0;
+    pq->qk_k_frac    = 0;
     if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR) {
 #if LUT_KV_AVX512_BUILD
         if (lut_kv_has_avx512()) {
@@ -1402,6 +1403,7 @@ static void prepare_query_lut_nf1_raw(const float * restrict mu_k,
                                       float scale,
                                       prepared_q_t * restrict pq) {
     pq->qk_i32_shift = 0;
+    pq->qk_k_frac    = 0;
     if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR) {
 #if LUT_KV_AVX512_BUILD
         if (lut_kv_has_avx512()) {
@@ -1440,6 +1442,7 @@ static int prepare_i32_scales(int k_frac, prepared_q_t *pq) {
     for (int b = 0; b < 4; ++b)
         pq->qk_i32_w[b] = (int16_t)nearbyintf(pq->lut_scale_idx28[b] * gain);
     pq->qk_i32_shift = f;
+    pq->qk_k_frac    = (int16_t)k_frac;
     return 0;
 }
 

@@ -37,6 +37,7 @@ enum {
 
     /* All-Integer 32..128-page super-tile workspace (`32` direct-mapped octave bins per query = 512
      * primary bins covering a full 32-octave `2^-33..2^-2` window + 1024 overflow replay bins). */
+    LUT_KV_SME2_I32_MAX_QK_SP = 128,
     LUT_KV_SME2_I32_PRIM_BINS = 16 * 32,
     LUT_KV_SME2_I32_MAX_SUBS  = 256,
     LUT_KV_SME2_I32_BMASK_W   = 24,
@@ -44,6 +45,11 @@ enum {
     LUT_KV_SME2_I32_MAX_EVTS  = 1024,
     LUT_KV_SME2_I32_WG_BYTES  = 256 * 1024 + 2048
 };
+
+/* Weighted least-squares rational scale mapping `INT8` `{-10, -3, +3, +10}` to `NF2-IP`
+ * `[-1.51041761, -0.45278003, +0.45278003, +1.51041761]` (`0.45278003 / 1.51041761 = 0.29977142`,
+ * continued fraction `[0; 3, 2, 1, 437]` -> `3/10` within `0.012%` on `±C2` and `0.064%` on `±C1`). */
+#define LUT_KV_SME2_NF2_K10_ALPHA 0.15102360f
 
 static inline void sme2_init_zt_v_lut(uint8_t zt_v_lut[64]) {
     for (int i = 0; i < 16; ++i) {
@@ -54,6 +60,24 @@ static inline void sme2_init_zt_v_lut(uint8_t zt_v_lut[64]) {
         zt_v_lut[4 * i + 3] = v;
     }
 }
+
+static inline void sme2_init_zt_nf2_k10(uint8_t zt_k_lut[64]) {
+    static const int8_t k_lv[4] = { -10, -3, +3, +10 };
+    memset(zt_k_lut, 0, 64);
+    for (int i = 0; i < 4; ++i) {
+        uint8_t v = (uint8_t)k_lv[i];
+        zt_k_lut[4 * i + 0] = v;
+        zt_k_lut[4 * i + 1] = v;
+        zt_k_lut[4 * i + 2] = v;
+        zt_k_lut[4 * i + 3] = v;
+    }
+}
+
+typedef struct {
+    int8_t  q_vnni[4][8][64]                  __attribute__((aligned(64)));
+    int16_t w_i32[4][LUT_KV_SME2_Q_TILE]      __attribute__((aligned(64)));
+    int32_t neg_rshift32[LUT_KV_SME2_Q_TILE]  __attribute__((aligned(64)));
+} sme2_qk_qtile_i32_t;
 
 static inline void sme2_prefetch_v_page_l2(const lut_v_page64_t *vp) {
     const uint8_t *base = (const uint8_t *)vp;
@@ -90,6 +114,8 @@ typedef struct {
     uint32_t            wg_used;
     int32_t             local_bins[4][LUT_KV_SME2_I32_MAX_BINS][32] __attribute__((aligned(64)));
     uint8_t             wg_arena[LUT_KV_SME2_I32_WG_BYTES] __attribute__((aligned(64)));
+    int16_t             qk_scores_st[LUT_KV_SME2_I32_MAX_QK_SP][LUT_KV_SME2_Q_TILE + 1][64] __attribute__((aligned(64)));
+    int32_t             qk_acc32_scr[LUT_KV_SME2_Q_TILE][80] __attribute__((aligned(64)));
 } sme2_i32_supertile_ws_t;
 
 typedef struct {
@@ -588,6 +614,170 @@ static inline void sme2_i32_flush_supertile_dispatch(sme2_i32_supertile_ws_t *ws
     if (nq <= 4)      sme2_i32_flush_supertile_le4(ws, nq, zt_v_lut);
     else if (nq <= 8) sme2_i32_flush_supertile_le8(ws, nq, zt_v_lut);
     else              sme2_i32_flush_supertile_gt8(ws, nq, zt_v_lut);
+}
+
+/* ============================================================================
+ * Phase 2A (`PSTATE.SM = 1`, Zero-FP All-Integer 2D Matrix `QK^T`):
+ *   `ZT0 + LUTI2 + SMOPA` directly over unmodified `lut_k_page64_t::codes[b][sg][64]`
+ *   (`0` `uzp/and/lsr` unpack instructions in `sg = 0..7` + 4-row `svread_hor_za32_s32_vg4`
+ *   drain + `svmullb/svmullt` free subpage 0/1 deinterleave).
+ *   Bounds: `|q_i8| <= 102`, `|k_i8| <= 10` -> `|D_b| <= 32,640 <= INT16_MAX`,
+ *   `|w_i32| <= 16,383` -> `4 * 32,640 * 16,383 = 2.139e9 < INT32_MAX` (zero overflow).
+ * ============================================================================ */
+
+LUT_KV_TARGET_NEON
+static void sme2_prepare_qk_qtile_i32(const prepared_q_t *pq,
+                                      int nq,
+                                      sme2_qk_qtile_i32_t *qt) {
+    float sign[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+    lut_kv_hadamard_sign128(sign);
+    memset(qt, 0, sizeof(*qt));
+
+    for (int qi = 0; qi < nq; ++qi) {
+        float q_rot[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+        for (int i = 0; i < LUT_KV_D_HEAD; i += 4) {
+            vst1q_f32(q_rot + i,
+                      vmulq_f32(vld1q_f32(pq[qi].q_raw_scaled_idx28 + i), vld1q_f32(sign + i)));
+        }
+        fwht128_neon(q_rot);
+
+        float q_sc[4], peak_sc = 0.0f;
+        for (int b = 0; b < 4; ++b) {
+            const float *qb = q_rot + 32 * b;
+            float32x4_t m0 = vmaxq_f32(vabsq_f32(vld1q_f32(qb +  0)), vabsq_f32(vld1q_f32(qb +  4)));
+            float32x4_t m1 = vmaxq_f32(vabsq_f32(vld1q_f32(qb +  8)), vabsq_f32(vld1q_f32(qb + 12)));
+            float32x4_t m2 = vmaxq_f32(vabsq_f32(vld1q_f32(qb + 16)), vabsq_f32(vld1q_f32(qb + 20)));
+            float32x4_t m3 = vmaxq_f32(vabsq_f32(vld1q_f32(qb + 24)), vabsq_f32(vld1q_f32(qb + 28)));
+            float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+            if (amax <= 1e-30f) {
+                q_sc[b] = 0.0f;
+            } else {
+                float inv = 102.0f / amax;
+                q_sc[b] = amax * (LUT_KV_SME2_NF2_K10_ALPHA / 102.0f);
+                if (q_sc[b] > peak_sc) peak_sc = q_sc[b];
+                for (int sg = 0; sg < 8; ++sg) {
+                    int32x4_t r = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(qb + 4 * sg), inv));
+                    int16x4_t s16 = vmax_s16(vdup_n_s16(-102), vmin_s16(vdup_n_s16(102), vqmovn_s32(r)));
+                    qt->q_vnni[b][sg][4 * qi + 0] = (int8_t)vget_lane_s16(s16, 0);
+                    qt->q_vnni[b][sg][4 * qi + 1] = (int8_t)vget_lane_s16(s16, 1);
+                    qt->q_vnni[b][sg][4 * qi + 2] = (int8_t)vget_lane_s16(s16, 2);
+                    qt->q_vnni[b][sg][4 * qi + 3] = (int8_t)vget_lane_s16(s16, 3);
+                }
+            }
+        }
+        int k_frac = (int)pq[qi].qk_k_frac;
+        int e = 0;
+        frexpf(peak_sc, &e);
+        int f32 = (peak_sc == 0.0f || (k_frac - e - 1) > 24) ? 24 : (k_frac - e - 1);
+        if (f32 < -12) f32 = -12;
+        float g32 = ldexpf(1.0f, f32 + 15 - k_frac);
+        while (nearbyintf(peak_sc * g32) > 16383.0f) {
+            --f32;
+            g32 *= 0.5f;
+        }
+        for (int b = 0; b < 4; ++b) {
+            qt->w_i32[b][qi] = (int16_t)nearbyintf(q_sc[b] * g32);
+        }
+        qt->neg_rshift32[qi] = -f32;
+    }
+}
+
+LUT_KV_TARGET_SME2 __arm_locally_streaming __arm_new("za") __arm_new("zt0") __attribute__((noinline))
+static void sme2_score_qk_tile_i32(const lut_k_page64_t *k_pool,
+                                   const lut_v_page64_t *v_pool,
+                                   const int32_t *table,
+                                   int p_start,
+                                   int np,
+                                   int p_end_total,
+                                   const sme2_qk_qtile_i32_t *qt,
+                                   int nq,
+                                   const uint8_t zt_k_lut[64],
+                                   int16_t scores_st[][LUT_KV_SME2_Q_TILE + 1][64],
+                                   int32_t acc32_scr[LUT_KV_SME2_Q_TILE][80]) {
+    svbool_t pg8   = svptrue_b8();
+    svbool_t pg16  = svptrue_b16();
+    svbool_t pg32  = svptrue_b32();
+    svbool_t pg_q  = svwhilelt_b8(0, nq * 4);
+    const int nq_quads = (nq + 3) >> 2;
+    svldr_zt(0, zt_k_lut);
+
+    for (int s = 0; s < np; ++s) {
+        int p_cur = p_start + s;
+        int phys  = table ? (int)table[p_cur] : p_cur;
+        if (p_cur + 3 < p_end_total) {
+            int pf = table ? (int)table[p_cur + 3] : (p_cur + 3);
+            const uint8_t *kb = (const uint8_t *)&k_pool[pf];
+            for (int off = 0; off < 2560; off += 256) __builtin_prefetch(kb + off, 0, 2);
+        }
+        if (v_pool) {
+            const uint8_t *ve = (const uint8_t *)v_pool[phys].exp;
+            __builtin_prefetch(ve +   0, 0, 2);
+            __builtin_prefetch(ve + 128, 0, 2);
+        }
+        const lut_k_page64_t *kp = &k_pool[phys];
+
+        for (int b = 0; b < 4; ++b) {
+            svzero_za();
+            #pragma clang loop unroll(full)
+            for (int sg = 0; sg < 8; ++sg) {
+                svint8_t   qv = svld1_s8(pg8, qt->q_vnni[b][sg]);
+                svint8x4_t kv = svluti2_lane_zt_s8_x4(0, svld1_u8(pg8, kp->codes[b][sg]), 0);
+                svmopa_za32_s8_m(0, pg_q, pg8, qv, svget4_s8(kv, 0));
+                svmopa_za32_s8_m(1, pg_q, pg8, qv, svget4_s8(kv, 1));
+                svmopa_za32_s8_m(2, pg_q, pg8, qv, svget4_s8(kv, 2));
+                svmopa_za32_s8_m(3, pg_q, pg8, qv, svget4_s8(kv, 3));
+            }
+            svint16_t hs0  = svld1_s16(pg16, kp->fixed_scales[b] +  0);
+            svint16_t hs1  = svld1_s16(pg16, kp->fixed_scales[b] + 32);
+            svint16_t h_01 = svzip1_s16(hs0, hs1);
+            svint16_t h_23 = svzip2_s16(hs0, hs1);
+
+            for (int qd = 0; qd < nq_quads; ++qd) {
+                uint32_t qb = (uint32_t)(4 * qd);
+                svint32x4_t t0 = svread_hor_za32_s32_vg4(0, qb);
+                svint32x4_t t1 = svread_hor_za32_s32_vg4(1, qb);
+                svint32x4_t t2 = svread_hor_za32_s32_vg4(2, qb);
+                svint32x4_t t3 = svread_hor_za32_s32_vg4(3, qb);
+
+                #define SME2_QK_DRAIN_LANE(ln) do { \
+                    int qi_ = (int)qb + (ln); \
+                    if (qi_ < nq) { \
+                        int16_t w_ = qt->w_i32[b][qi_]; \
+                        svint16_t m01_ = svqrdmulh_n_s16(h_01, w_); \
+                        svint16_t m23_ = svqrdmulh_n_s16(h_23, w_); \
+                        svint16_t d01_ = svuzp1_s16(svreinterpret_s16_s32(svget4_s32(t0, (ln))), \
+                                                    svreinterpret_s16_s32(svget4_s32(t1, (ln)))); \
+                        svint16_t d23_ = svuzp1_s16(svreinterpret_s16_s32(svget4_s32(t2, (ln))), \
+                                                    svreinterpret_s16_s32(svget4_s32(t3, (ln)))); \
+                        if (b == 0) { \
+                            svst1_s32(pg32, acc32_scr[qi_] +  0, svmullb_s32(d01_, m01_)); \
+                            svst1_s32(pg32, acc32_scr[qi_] + 16, svmullt_s32(d01_, m01_)); \
+                            svst1_s32(pg32, acc32_scr[qi_] + 32, svmullb_s32(d23_, m23_)); \
+                            svst1_s32(pg32, acc32_scr[qi_] + 48, svmullt_s32(d23_, m23_)); \
+                        } else if (b < 3) { \
+                            svst1_s32(pg32, acc32_scr[qi_] +  0, svmlalb_s32(svld1_s32(pg32, acc32_scr[qi_] +  0), d01_, m01_)); \
+                            svst1_s32(pg32, acc32_scr[qi_] + 16, svmlalt_s32(svld1_s32(pg32, acc32_scr[qi_] + 16), d01_, m01_)); \
+                            svst1_s32(pg32, acc32_scr[qi_] + 32, svmlalb_s32(svld1_s32(pg32, acc32_scr[qi_] + 32), d23_, m23_)); \
+                            svst1_s32(pg32, acc32_scr[qi_] + 48, svmlalt_s32(svld1_s32(pg32, acc32_scr[qi_] + 48), d23_, m23_)); \
+                        } else { \
+                            svint32_t vsh_ = svdup_s32(qt->neg_rshift32[qi_]); \
+                            svint32_t s0l_ = svqrshl_s32_x(pg32, svmlalb_s32(svld1_s32(pg32, acc32_scr[qi_] +  0), d01_, m01_), vsh_); \
+                            svint32_t s1l_ = svqrshl_s32_x(pg32, svmlalt_s32(svld1_s32(pg32, acc32_scr[qi_] + 16), d01_, m01_), vsh_); \
+                            svint32_t s0h_ = svqrshl_s32_x(pg32, svmlalb_s32(svld1_s32(pg32, acc32_scr[qi_] + 32), d23_, m23_), vsh_); \
+                            svint32_t s1h_ = svqrshl_s32_x(pg32, svmlalt_s32(svld1_s32(pg32, acc32_scr[qi_] + 48), d23_, m23_), vsh_); \
+                            svst1_s16(pg16, scores_st[s][qi_] +  0, svmax_n_s16_x(pg16, svuzp1_s16(svqxtnb_s32(s0l_), svqxtnb_s32(s0h_)), -32767)); \
+                            svst1_s16(pg16, scores_st[s][qi_] + 32, svmax_n_s16_x(pg16, svuzp1_s16(svqxtnb_s32(s1l_), svqxtnb_s32(s1h_)), -32767)); \
+                        } \
+                    } \
+                } while (0)
+                SME2_QK_DRAIN_LANE(0);
+                SME2_QK_DRAIN_LANE(1);
+                SME2_QK_DRAIN_LANE(2);
+                SME2_QK_DRAIN_LANE(3);
+                #undef SME2_QK_DRAIN_LANE
+            }
+        }
+    }
 }
 
 static inline void sme2_flush_supertile_dispatch(const sme2_supertile_queue_t *q_st,

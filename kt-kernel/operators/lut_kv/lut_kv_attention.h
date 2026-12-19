@@ -317,7 +317,8 @@ typedef struct {
     float   q_mu_log2;
     int16_t qk_i32_w[4];           /* Query multipliers for converted NF2 pages */
     int32_t qk_i32_shift;          /* Positive shared fractional bits, or 0 for FP16 pages */
-    uint8_t _pad[28];
+    int16_t qk_k_frac;             /* Fixed-point binary exponent of K `fixed_scales` */
+    uint8_t _pad[26];
 } lut_kv_prepared_q_t;
 
 /* Prepare one query for the corresponding cache, including its scale encoding.
