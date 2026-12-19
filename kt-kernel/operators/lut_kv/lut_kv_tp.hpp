@@ -28,7 +28,7 @@ static_assert(sizeof(lut_kv_prepared_q_t) % 64 == 0, "lut_kv_prepared_q_t must b
 static_assert(sizeof(lut_kv_partial_t) % 64 == 0, "lut_kv_partial_t must be 64-byte aligned");
 
 constexpr int kMaxDecodeSplits = 64;
-constexpr int kMaxDecodeQGroup = 8;
+constexpr int kMaxDecodeQGroup = 16;
 // Multi-core aggregate L2/L3 cache holds <=4K contexts (~3.4 MiB across 8 KV heads);
 // switch multi-core decode from GQA subdivision to GQA-grouped Split-KV at >=8K (128 pages).
 constexpr int kMultiCoreSplitMinPages = 128;
@@ -1169,17 +1169,18 @@ class LUT_KV_TP {
                        int n_subpages, int kv_len, float scale, float tau_log2, LUTKVDtype dtype) {
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
 
-    // Bundle GQA sibling heads (up to 4) with query-token blocking (up to 16 -> max 64 queries per scan)
-    // so 2 KV subpages (13.5 KiB) stay hot in L1d across both GQA heads and consecutive query tokens.
+    // Bundle GQA sibling heads (up to 16) with query-token blocking (up to 64 queries per scan)
+    // so KV subpages stay hot in L1d/L2 across both GQA heads and consecutive query tokens
+    // while filling 16x16 SME2 ZA tiles in a single KV DRAM pass.
     int q_group = 1;
-    for (int g = std::min(gqa_ratio, 4); g >= 1; --g) {
+    for (int g = std::min(gqa_ratio, kt_lut_kv::kMaxDecodeQGroup); g >= 1; --g) {
       if (gqa_ratio % g == 0) {
         q_group = g;
         break;
       }
     }
 
-    int blk_sz = std::min(16, q_len);
+    int blk_sz = std::min(std::max(1, 64 / q_group), q_len);
     const int min_tasks = std::max(1, 2 * local_threads);
     while (blk_sz > 1) {
       int n_qb = (q_len + blk_sz - 1) / blk_sz;

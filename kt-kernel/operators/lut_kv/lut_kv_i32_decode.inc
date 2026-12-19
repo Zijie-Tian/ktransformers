@@ -21,7 +21,7 @@
  */
 
 enum {
-    LUT_KV_I32_PV_BINS   = 8,
+    LUT_KV_I32_PV_BINS   = 32,
     LUT_KV_I32_MAX_PAGES = INT32_MAX / (LUT_KV_PAGE_TOKENS * 144)
 };
 
@@ -386,6 +386,72 @@ static void i32_scalar_pages_nq(const lut_k_page64_t * LUT_KV_RESTRICT k_pool,
 
 #if LUT_KV_NEON_BUILD
 LUT_KV_TARGET_NEON __attribute__((noinline))
+static void i32_merge_bin_neon(lut_i32_panel_t *panel, int slot) {
+    const int32_t *dot = panel->dot[slot];
+    uint32x4_t o0 = vorrq_u32(vld1q_u32((const uint32_t *)(dot +  0)),
+                              vld1q_u32((const uint32_t *)(dot +  4)));
+    uint32x4_t o1 = vorrq_u32(vld1q_u32((const uint32_t *)(dot +  8)),
+                              vld1q_u32((const uint32_t *)(dot + 12)));
+    uint32x4_t o2 = vorrq_u32(vld1q_u32((const uint32_t *)(dot + 16)),
+                              vld1q_u32((const uint32_t *)(dot + 20)));
+    uint32x4_t o3 = vorrq_u32(vld1q_u32((const uint32_t *)(dot + 24)),
+                              vld1q_u32((const uint32_t *)(dot + 28)));
+    if (!vmaxvq_u32(vorrq_u32(vorrq_u32(o0, o1), vorrq_u32(o2, o3)))) return;
+
+    const int key = panel->key[slot];
+    const int exp = floor_div28_i32(key);
+    const int32_t phase32 = (int32_t)k_lut_i32_phase_q30[key - 28 * exp];
+
+    if (panel->exponent == INT_MIN) {
+        panel->exponent = exp;
+        for (int j = 0; j < 32; j += 4) {
+            int32x4_t d = vld1q_s32(dot + j);
+            int64x2_t p_lo = vmull_n_s32(vget_low_s32(d), phase32);
+            int64x2_t p_hi = vmull_high_n_s32(d, phase32);
+            vst1q_s64(panel->combined + j + 0, vrshrq_n_s64(p_lo, 8));
+            vst1q_s64(panel->combined + j + 2, vrshrq_n_s64(p_hi, 8));
+        }
+        return;
+    }
+    if (panel->exponent < exp) {
+        int rshift = exp - panel->exponent;
+        panel->exponent = exp;
+        if (rshift >= 63) {
+            memset(panel->combined, 0, sizeof(panel->combined));
+        } else {
+            int64x2_t vneg = vdupq_n_s64(-(int64_t)rshift);
+            for (int j = 0; j < 32; j += 4) {
+                vst1q_s64(panel->combined + j + 0, vrshlq_s64(vld1q_s64(panel->combined + j + 0), vneg));
+                vst1q_s64(panel->combined + j + 2, vrshlq_s64(vld1q_s64(panel->combined + j + 2), vneg));
+            }
+        }
+    }
+    const int shift = 8 + panel->exponent - exp;
+    if (shift >= 63) return;
+    const int64x2_t vneg = vdupq_n_s64(-(int64_t)shift);
+    for (int j = 0; j < 32; j += 4) {
+        int32x4_t d = vld1q_s32(dot + j);
+        int64x2_t p_lo = vmull_n_s32(vget_low_s32(d), phase32);
+        int64x2_t p_hi = vmull_high_n_s32(d, phase32);
+        vst1q_s64(panel->combined + j + 0, vaddq_s64(vld1q_s64(panel->combined + j + 0), vrshlq_s64(p_lo, vneg)));
+        vst1q_s64(panel->combined + j + 2, vaddq_s64(vld1q_s64(panel->combined + j + 2), vrshlq_s64(p_hi, vneg)));
+    }
+}
+
+static inline LUT_KV_TARGET_NEON int32_t *i32_get_bin_neon(lut_i32_row_t *s, int b, int e_tb) {
+    lut_i32_panel_t *panel = &s->panel[b];
+    int slot = (int)((unsigned)e_tb & (LUT_KV_I32_PV_BINS - 1));
+    int key  = s->peak + 28 * (e_tb - 2);
+    if (__builtin_expect(panel->key[slot] != key, 0)) {
+        if (panel->key[slot] != INT_MIN) i32_merge_bin_neon(panel, slot);
+        panel->key[slot] = key;
+        const int32x4_t vz = vdupq_n_s32(0);
+        for (int c = 0; c < 32; c += 4) vst1q_s32(panel->dot[slot] + c, vz);
+    }
+    return panel->dot[slot];
+}
+
+LUT_KV_TARGET_NEON __attribute__((noinline))
 static void i32_neon_dot(const uint8_t qs[4][64], int8x16_t table,
                          int8x16_t w[4][2], int32_t *dst[4], int offset) {
     for (int j = 0; j < 16; j += 4) {
@@ -467,7 +533,7 @@ void i32_neon_pages_core(const lut_k_page64_t *k_pool,
                     int et = floor_exp_idx28(pt);
                     w[q][0] = vreinterpretq_s8_u8(neon_weights16_idx28(&lut, a[0], a[1], (int16_t)(28 * et - 58), all));
                     w[q][1] = vreinterpretq_s8_u8(neon_weights16_idx28(&lut, a[2], a[3], (int16_t)(28 * et - 58), all));
-                    dst[q]  = i32_get_bin(&state[q], b, et);
+                    dst[q]  = i32_get_bin_neon(&state[q], b, et);
                 }
                 i32_neon_dot(v->qs[sub][2 * b], v_table, w, dst, 0);
                 i32_neon_dot(v->qs[sub][2 * b + 1], v_table, w, dst, 16);
@@ -643,7 +709,7 @@ static void i32_neon_pages_nq(const lut_k_page64_t *k_pool,
                     int et = floor_exp_idx28(pt);
                     w_lo[nb] = vreinterpretq_s8_u8(neon_weights16_idx28(&lut, a[0], a[1], (int16_t)(28 * et - 58), all));
                     w_hi[nb] = vreinterpretq_s8_u8(neon_weights16_idx28(&lut, a[2], a[3], (int16_t)(28 * et - 58), all));
-                    dst[nb]  = i32_get_bin(&state[q], b, et);
+                    dst[nb]  = i32_get_bin_neon(&state[q], b, et);
                     ++nb;
                 }
                 if (nb == 0) continue;
@@ -653,6 +719,616 @@ static void i32_neon_pages_nq(const lut_k_page64_t *k_pool,
         }
     }
 }
+
+#if LUT_KV_SME2_BUILD
+static inline int i32_should_use_sme2(int nq, int n_pages, int32_t tau_idx28) {
+    if (nq < 2 || n_pages <= 0 || !lut_kv_has_sme2()) return 0;
+    int mode = get_configured_backend_mode();
+    if (__builtin_expect(mode != LUT_KV_BACKEND_AUTO, 0)) {
+        return (mode == LUT_KV_BACKEND_SME2) ? 1 : 0;
+    }
+    if (tau_idx28 > INT32_MIN) return 0;
+    return (nq >= 9 && n_pages >= 8) ? 1 : 0;
+}
+
+typedef struct {
+    int      peak;
+    int      exponent;
+    uint32_t phase;
+    int64_t  den;
+} i32_sme2_row_hdr_t;
+
+static inline int i32_sme2_update_hdr(i32_sme2_row_hdr_t *h, int peak) {
+    if (__builtin_expect(peak > h->peak, 0)) {
+        int e = floor_div28_i32(peak);
+        if (h->peak != INT16_MIN && e > h->exponent) {
+            h->den = i32_rshift64(h->den, e - h->exponent);
+        }
+        h->exponent = e;
+        h->phase    = k_lut_i32_phase_q30[peak - 28 * e];
+        h->peak     = peak;
+    }
+    return floor_exp_idx28(peak - h->peak);
+}
+
+static inline void i32_sme2_add_mass(i32_sme2_row_hdr_t *h, int sum, int e_p) {
+    h->den += i32_rshift64((int64_t)sum * (int64_t)h->phase * 64, 1 - e_p);
+}
+
+static inline LUT_KV_TARGET_NEON void i32_sme2_ensure_bin_key(lut_i32_panel_t *panel, int slot, int key) {
+    if (__builtin_expect(panel->key[slot] != key, 0)) {
+        if (panel->key[slot] != INT_MIN) i32_merge_bin_neon(panel, slot);
+        panel->key[slot] = key;
+        const int32x4_t vz = vdupq_n_s32(0);
+        for (int c = 0; c < 32; c += 4) vst1q_s32(panel->dot[slot] + c, vz);
+    }
+}
+
+typedef struct {
+    int16x8_t  ev[4][4];
+    uint16x8_t nz[4][4];
+    int32_t    max_ev[4];
+    int32_t    max_ev_sub;
+    uint8_t    blk_valid;
+} i32_sme2_vexp_sub_t;
+
+static inline LUT_KV_TARGET_NEON __attribute__((always_inline))
+void i32_sme2_expand_vexp_sub(const lut_v_page64_t *vp, int sub, i32_sme2_vexp_sub_t *out) {
+    const uint16x8_t vz16 = vdupq_n_u16(0);
+    const int16x8_t  v127 = vdupq_n_s16(127);
+    uint8_t vm = 0;
+    int32_t mev_sub = INT32_MIN / 2;
+    for (int b = 0; b < 4; ++b) {
+        uint8x16_t ex0 = vld1q_u8(vp->exp[sub][b] +  0);
+        uint8x16_t ex1 = vld1q_u8(vp->exp[sub][b] + 16);
+        uint8_t max_ue = vmaxvq_u8(vmaxq_u8(ex0, ex1));
+        if (!max_ue) continue;
+        vm |= (uint8_t)(1u << b);
+        int32_t mev = 28 * ((int32_t)max_ue - 127);
+        out->max_ev[b] = mev;
+        if (mev > mev_sub) mev_sub = mev;
+        uint16x8_t r0 = vmovl_u8(vget_low_u8(ex0)), r1 = vmovl_high_u8(ex0);
+        uint16x8_t r2 = vmovl_u8(vget_low_u8(ex1)), r3 = vmovl_high_u8(ex1);
+        out->ev[b][0] = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(r0), v127), 28);
+        out->ev[b][1] = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(r1), v127), 28);
+        out->ev[b][2] = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(r2), v127), 28);
+        out->ev[b][3] = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(r3), v127), 28);
+        out->nz[b][0] = vcgtq_u16(r0, vz16);
+        out->nz[b][1] = vcgtq_u16(r1, vz16);
+        out->nz[b][2] = vcgtq_u16(r2, vz16);
+        out->nz[b][3] = vcgtq_u16(r3, vz16);
+    }
+    out->max_ev_sub = mev_sub;
+    out->blk_valid  = vm;
+}
+
+static inline LUT_KV_TARGET_NEON __attribute__((always_inline))
+void i32_sme2_softpack_quad_sub(const int16_t scores_q[][64],
+                                const int16_t peaks_q[][2],
+                                int sub,
+                                int lanes,
+                                uint32_t page_act_q4,
+                                int has_tau,
+                                int32_t tau_idx28,
+                                const i32_sme2_vexp_sub_t *vx,
+                                const neon_exp_table_t *lut,
+                                i32_sme2_row_hdr_t *hdr_q,
+                                uint8_t * const wg_ptrs[4],
+                                int w_stride,
+                                int qd,
+                                int q_quads,
+                                int qb,
+                                const int cur_key[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS],
+                                int *any_key_diff_io,
+                                int key_out[4][LUT_KV_SME2_Q_TILE],
+                                uint8_t slot_out[4][LUT_KV_SME2_Q_TILE],
+                                uint16_t nz_out[4],
+                                uint8_t written_quads[4]) {
+    const uint8x16_t all      = vdupq_n_u8(255);
+    const uint8x16_t vzero8   = vdupq_n_u8(0);
+    const int16x8_t  vmin_act = vdupq_n_s16(-32767);
+    const int16x8_t  vninf16  = vdupq_n_s16(INT16_MIN);
+    const int32_t    mev_sub  = vx->max_ev_sub;
+
+    int16x8_t u0_0 = vninf16, u0_1 = vninf16, u0_2 = vninf16, u0_3 = vninf16;
+    int16x8_t u1_0 = vninf16, u1_1 = vninf16, u1_2 = vninf16, u1_3 = vninf16;
+    int16x8_t u2_0 = vninf16, u2_1 = vninf16, u2_2 = vninf16, u2_3 = vninf16;
+    int16x8_t u3_0 = vninf16, u3_1 = vninf16, u3_2 = vninf16, u3_3 = vninf16;
+    int32_t   dp[4]    = { INT32_MIN / 2, INT32_MIN / 2, INT32_MIN / 2, INT32_MIN / 2 };
+    uint32_t  lane_act = 0;
+
+#define I32_SME2_PREP_LANE(lane, ua, ub, uc, ud) do { \
+    if (lanes > (lane) && (page_act_q4 & (1u << (lane)))) { \
+        int16_t pk = peaks_q[(lane)][sub]; \
+        if (!(has_tau && hdr_q[(lane)].peak != INT16_MIN && pk <= hdr_q[(lane)].peak && \
+              ((int32_t)pk - (int32_t)hdr_q[(lane)].peak) < tau_idx28)) { \
+            int ep = i32_sme2_update_hdr(&hdr_q[(lane)], pk); \
+            int32_t delta = (int32_t)pk - (int32_t)hdr_q[(lane)].peak; \
+            dp[(lane)] = delta; \
+            if (!has_tau && ep <= -47 && (delta + mev_sub) < -3612) { \
+                /* Both denominator AND all 4 V blocks mathematically underflow to 0 (`pt < -3612`)! */ \
+                lane_act |= (1u << (lane)); \
+            } else { \
+                int16x8_t r = vdupq_n_s16((int16_t)hdr_q[(lane)].peak); \
+                const int16_t *sq = scores_q[(lane)] + 32 * sub; \
+                ua = vqsubq_s16(vld1q_s16(sq +  0), r); \
+                ub = vqsubq_s16(vld1q_s16(sq +  8), r); \
+                uc = vqsubq_s16(vld1q_s16(sq + 16), r); \
+                ud = vqsubq_s16(vld1q_s16(sq + 24), r); \
+                if (!has_tau && ep <= -47) { \
+                    lane_act |= (1u << (lane)); \
+                } else { \
+                    uint8x16_t lo = neon_weights16_idx28(lut, ua, ub, (int16_t)(28 * ep - 58), all); \
+                    uint8x16_t hi = neon_weights16_idx28(lut, uc, ud, (int16_t)(28 * ep - 58), all); \
+                    int sum = (int)vaddlvq_u8(vaddq_u8(lo, hi)); \
+                    if (!has_tau || sum > 0) { \
+                        i32_sme2_add_mass(&hdr_q[(lane)], sum, ep); \
+                        lane_act |= (1u << (lane)); \
+                    } \
+                } \
+            } \
+        } \
+    } \
+} while (0)
+
+    I32_SME2_PREP_LANE(0, u0_0, u0_1, u0_2, u0_3);
+    I32_SME2_PREP_LANE(1, u1_0, u1_1, u1_2, u1_3);
+    I32_SME2_PREP_LANE(2, u2_0, u2_1, u2_2, u2_3);
+    I32_SME2_PREP_LANE(3, u3_0, u3_1, u3_2, u3_3);
+#undef I32_SME2_PREP_LANE
+
+    if (!lane_act) {
+        for (int b = 0; b < 4; ++b) {
+            if (!(vx->blk_valid & (1u << b))) continue;
+            for (int l = 0; l < lanes; ++l) slot_out[b][qb + l] = 0xFFu;
+        }
+        return;
+    }
+
+    const int pk0 = hdr_q[0].peak;
+    const int pk1 = (lanes > 1) ? hdr_q[1].peak : 0;
+    const int pk2 = (lanes > 2) ? hdr_q[2].peak : 0;
+    const int pk3 = (lanes > 3) ? hdr_q[3].peak : 0;
+
+    int akd = *any_key_diff_io;
+    const int qb_off = 16 * qd;
+
+    for (int b = 0; b < 4; ++b) {
+        if (!(vx->blk_valid & (1u << b))) continue;
+        const int32_t max_ev_b = vx->max_ev[b];
+        int16x8_t  ev0 = vx->ev[b][0], ev1 = vx->ev[b][1], ev2 = vx->ev[b][2], ev3 = vx->ev[b][3];
+        uint16x8_t nz0 = vx->nz[b][0], nz1 = vx->nz[b][1], nz2 = vx->nz[b][2], nz3 = vx->nz[b][3];
+
+        uint8x16_t wl0 = vzero8, wh0 = vzero8, wl1 = vzero8, wh1 = vzero8;
+        uint8x16_t wl2 = vzero8, wh2 = vzero8, wl3 = vzero8, wh3 = vzero8;
+        uint16_t m_b = 0;
+
+#define I32_SME2_COMP_W(lane, pk_val, ua, ub, uc, ud, wlo, who) do { \
+    if (lanes > (lane)) { \
+        int qi = qb + (lane); \
+        if (!(lane_act & (1u << (lane)))) { \
+            slot_out[b][qi] = 0xFFu; \
+        } else if (!has_tau && (dp[(lane)] + max_ev_b) < -3612) { \
+            const uint8_t sl127 = (uint8_t)((unsigned)(-127) & (LUT_KV_I32_PV_BINS - 1)); \
+            int ky = (pk_val) - 3612; \
+            key_out[b][qi]  = ky; \
+            slot_out[b][qi] = sl127; \
+            if (__builtin_expect(cur_key[qi][b][sl127] != ky, 0)) akd = 1; \
+        } else { \
+            int16x8_t a0 = vbslq_s16(nz0, vmaxq_s16(vqaddq_s16(ua, ev0), vmin_act), vninf16); \
+            int16x8_t a1 = vbslq_s16(nz1, vmaxq_s16(vqaddq_s16(ub, ev1), vmin_act), vninf16); \
+            int16x8_t a2 = vbslq_s16(nz2, vmaxq_s16(vqaddq_s16(uc, ev2), vmin_act), vninf16); \
+            int16x8_t a3 = vbslq_s16(nz3, vmaxq_s16(vqaddq_s16(ud, ev3), vmin_act), vninf16); \
+            int pt = vmaxvq_s16(vmaxq_s16(vmaxq_s16(a0, a1), vmaxq_s16(a2, a3))); \
+            if (has_tau && pt == INT16_MIN) { \
+                slot_out[b][qi] = 0xFFu; \
+            } else { \
+                int et = floor_exp_idx28(pt); \
+                int ky = (pk_val) + 28 * (et - 2); \
+                uint8_t sl = (uint8_t)((unsigned)et & (LUT_KV_I32_PV_BINS - 1)); \
+                key_out[b][qi]  = ky; \
+                slot_out[b][qi] = sl; \
+                if (__builtin_expect(cur_key[qi][b][sl] != ky, 0)) akd = 1; \
+                if (pt >= -3612) { \
+                    m_b |= (uint16_t)(1u << qi); \
+                    wlo = neon_weights16_idx28(lut, a0, a1, (int16_t)(28 * et - 58), all); \
+                    who = neon_weights16_idx28(lut, a2, a3, (int16_t)(28 * et - 58), all); \
+                } \
+            } \
+        } \
+    } \
+} while (0)
+
+        I32_SME2_COMP_W(0, pk0, u0_0, u0_1, u0_2, u0_3, wl0, wh0);
+        I32_SME2_COMP_W(1, pk1, u1_0, u1_1, u1_2, u1_3, wl1, wh1);
+        I32_SME2_COMP_W(2, pk2, u2_0, u2_1, u2_2, u2_3, wl2, wh2);
+        I32_SME2_COMP_W(3, pk3, u3_0, u3_1, u3_2, u3_3, wl3, wh3);
+#undef I32_SME2_COMP_W
+
+        if (m_b) {
+            nz_out[b]        |= m_b;
+            written_quads[b] |= (uint8_t)(1u << qd);
+            if (q_quads == 1) {
+                sme2_neon_pack_4q_stride16(wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3, wg_ptrs[b]);
+            } else {
+                sme2_neon_pack_4q_wg_compact(wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3,
+                                             wg_ptrs[b], w_stride, qb_off);
+            }
+        }
+    }
+
+    *any_key_diff_io = akd;
+}
+
+static LUT_KV_SME2_TLS sme2_i32_supertile_ws_t g_i32_sme2_tls_ws __attribute__((aligned(64)));
+
+static inline LUT_KV_TARGET_NEON
+void i32_sme2_init_supertile_state(sme2_i32_supertile_ws_t *ws,
+                                   int nq,
+                                   uint16_t active_bin[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS]) {
+    for (int b = 0; b < 4; ++b) {
+        for (int w = 0; w < LUT_KV_SME2_I32_BMASK_W; ++w) ws->dirty_bmask[b][w] = 0ULL;
+        ws->njobs[b]  = 0;
+        ws->nevts[b]  = 0;
+        ws->nextra[b] = 0;
+    }
+    ws->wg_used = 0;
+    for (int q = 0; q < nq; ++q) {
+        for (int b = 0; b < 4; ++b) {
+            for (int sl = 0; sl < LUT_KV_I32_PV_BINS; ++sl) {
+                /* `sl * 16 + q`: contiguous 128B bins across all 16 queries for octave `sl`
+                 * (eliminates 4 KiB / 16 KiB power-of-2 L1D set-associative conflict aliasing!). */
+                uint16_t bid = (uint16_t)(sl * LUT_KV_SME2_Q_TILE + q);
+                active_bin[q][b][sl]  = bid;
+                ws->bin_owner[b][bid] = (uint16_t)((q << 5) | sl);
+            }
+        }
+    }
+}
+
+static inline LUT_KV_TARGET_NEON
+void i32_sme2_reset_supertile_state(sme2_i32_supertile_ws_t *ws,
+                                    int nq,
+                                    uint16_t active_bin[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS]) {
+    for (int b = 0; b < 4; ++b) {
+        const int ne_extra = ws->nextra[b];
+        const int max_w = (LUT_KV_SME2_I32_PRIM_BINS + ne_extra + 63) >> 6;
+        for (int w = 0; w < max_w; ++w) ws->dirty_bmask[b][w] = 0ULL;
+        ws->njobs[b]  = 0;
+        ws->nevts[b]  = 0;
+        ws->nextra[b] = 0;
+        if (__builtin_expect(ne_extra > 0, 0)) {
+            for (int q = 0; q < nq; ++q) {
+                for (int sl = 0; sl < LUT_KV_I32_PV_BINS; ++sl) {
+                    active_bin[q][b][sl] = (uint16_t)(sl * LUT_KV_SME2_Q_TILE + q);
+                }
+            }
+        }
+    }
+    ws->wg_used = 0;
+}
+
+static LUT_KV_TARGET_NEON __attribute__((noinline))
+void i32_sme2_commit_supertile(sme2_i32_supertile_ws_t *ws,
+                               int nq,
+                               int any_dirty,
+                               uint16_t active_bin[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS],
+                               lut_i32_row_t *state,
+                               const uint8_t zt_v_lut[64]) {
+    if (any_dirty) {
+        sme2_i32_flush_supertile_dispatch(ws, nq, zt_v_lut);
+    }
+    for (int b = 0; b < 4; ++b) {
+        const int ne = ws->nevts[b];
+        for (int e = 0; e < ne; ++e) {
+            const sme2_i32_key_evt_t *ev = &ws->evts[b][e];
+            lut_i32_panel_t *panel = &state[ev->qi].panel[b];
+            if (ev->old_bin != 0xFFFFu) {
+                int32_t *dst = panel->dot[ev->sl];
+                const int32_t *src = ws->local_bins[b][ev->old_bin];
+                for (int c = 0; c < 32; c += 4) {
+                    vst1q_s32(dst + c, vaddq_s32(vld1q_s32(dst + c), vld1q_s32(src + c)));
+                }
+                ws->dirty_bmask[b][ev->old_bin >> 6] &= ~(1ULL << (ev->old_bin & 63));
+            }
+            i32_sme2_ensure_bin_key(panel, ev->sl, ev->new_key);
+        }
+        if (any_dirty) {
+            const int max_w = (LUT_KV_SME2_I32_PRIM_BINS + ws->nextra[b] + 63) >> 6;
+            for (int w = 0; w < max_w; ++w) {
+                uint64_t dm = ws->dirty_bmask[b][w];
+                while (dm) {
+                    int bit = __builtin_ctzll(dm);
+                    dm &= (dm - 1ULL);
+                    int bid = (w << 6) + bit;
+                    uint16_t own = ws->bin_owner[b][bid];
+                    int q  = (int)(own >> 5);
+                    int sl = (int)(own & (LUT_KV_I32_PV_BINS - 1));
+                    int32_t *dst = state[q].panel[b].dot[sl];
+                    const int32_t *src = ws->local_bins[b][bid];
+                    for (int c = 0; c < 32; c += 4) {
+                        vst1q_s32(dst + c, vaddq_s32(vld1q_s32(dst + c), vld1q_s32(src + c)));
+                    }
+                }
+            }
+        }
+    }
+    i32_sme2_reset_supertile_state(ws, nq, active_bin);
+}
+
+/* Super-tiled 2..16Q All-Integer SME2 microkernel (`ZT0 + LUTI4 + USMOPA -> 32 KiB L1D Bins`):
+ *   - `PSTATE.SM = 0`: Uninterrupted 64..128-page 4.5 GHz 4-pipe NEON QK + L2 V-page stream prefetch
+ *     + zero-Phi 4Q-quad Q36 INT64 Online-Softmax + mathematical underflow bypass (`ep <= -47` &
+ *     `dp + max_ev < -3612`) + 128-bin overflow replay (eliminates early mod-8 collision `smstop`).
+ *   - `PSTATE.SM = 1`: Enters streaming mode once per 64..128 pages, runs zero-FP `LUTI4 + USMOPA`
+ *     into 32 KiB L1D `local_bins[256][32]` inside `_Thread_local` workspace (`0` stack-probe bytes).
+ *   - 100% bit-exact (`memcmp == 0` on `lut_kv_i32_partial_t`) with C11 scalar & NEON. */
+LUT_KV_TARGET_NEON __attribute__((noinline))
+static void i32_sme2_pages_nq(const lut_k_page64_t *k_pool,
+                              const lut_v_page64_t *v_pool,
+                              const int32_t *table,
+                              const prepared_q_t *pq,
+                              int nq,
+                              int start,
+                              int end,
+                              int32_t tau_idx28,
+                              lut_i32_row_t *state) {
+    if (start >= end) return;
+    if (nq <= 1) {
+        i32_neon_pages_nq(k_pool, v_pool, table, pq, nq, start, end, tau_idx28, state);
+        return;
+    }
+
+    const neon_exp_table_t lut = {
+        vld1q_u8_x4(g_exp2_mxfp4_lut),
+        vld1q_u8_x4(g_exp2_mxfp4_lut + 64)
+    };
+    const uint8x16_t vzero8 = vdupq_n_u8(0);
+    uint8_t zt_v_lut[64] __attribute__((aligned(64)));
+    sme2_init_zt_v_lut(zt_v_lut);
+
+    sme2_i32_supertile_ws_t *ws = &g_i32_sme2_tls_ws;
+
+    i32_sme2_row_hdr_t hdr[LUT_KV_SME2_Q_TILE];
+    int cur_key[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS];
+    uint16_t active_bin[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS];
+    for (int q = 0; q < nq; ++q) {
+        hdr[q].peak     = state[q].peak;
+        hdr[q].exponent = state[q].exponent;
+        hdr[q].phase    = state[q].phase;
+        hdr[q].den      = state[q].den;
+        for (int b = 0; b < 4; ++b) {
+            for (int i = 0; i < LUT_KV_I32_PV_BINS; ++i) {
+                cur_key[q][b][i] = state[q].panel[b].key[i];
+            }
+        }
+    }
+
+    const int has_tau        = (tau_idx28 > INT32_MIN);
+    const int q_quads        = (nq + 3) >> 2;
+    const uint8_t full_qmask = (uint8_t)((1u << q_quads) - 1u);
+    const int w_stride       = (nq <= 4) ? 16 : ((nq <= 8) ? 32 : 64);
+    const uint32_t job_bytes = (uint32_t)(8 * w_stride);
+    const int max_sp         = (nq <= 4) ? 128 : 64;
+    i32_sme2_init_supertile_state(ws, nq, active_bin);
+    int pages_queued = 0;
+    int any_dirty    = 0;
+    int any_evts     = 0;
+
+    for (int p = start; p < end; ++p) {
+        if (p + 2 < end) {
+            int pf_k = table ? (int)table[p + 2] : (p + 2);
+            prefetch_k_page_neon(&k_pool[pf_k]);
+            if (!has_tau) sme2_prefetch_v_page_l2(&v_pool[pf_k]);
+        }
+        int phys = table ? (int)table[p] : p;
+        const lut_k_page64_t *kp = &k_pool[phys];
+
+        int16_t scores_page[LUT_KV_SME2_Q_TILE][64] __attribute__((aligned(64)));
+        int16_t peaks_page[LUT_KV_SME2_Q_TILE][2];
+        int q = 0;
+        for (; q + 4 <= nq; q += 4) {
+            neon_score_page_4q_peaks_idx28_i32(pq + q, kp, &scores_page[q], &peaks_page[q]);
+        }
+        if (q + 3 <= nq) {
+            neon_score_page_3q_peaks_idx28(pq + q, kp, &scores_page[q], &peaks_page[q]);
+            q += 3;
+        }
+        for (; q + 2 <= nq; q += 2) {
+            neon_score_page_2q_peaks_idx28(pq + q, kp,
+                                           scores_page[q], scores_page[q + 1],
+                                           peaks_page[q], peaks_page[q + 1]);
+        }
+        for (; q < nq; ++q) {
+            neon_score_page_1q_peaks_idx28(pq + q, kp, scores_page[q], peaks_page[q]);
+        }
+
+        uint32_t page_active_mask = (1u << nq) - 1u;
+        if (has_tau) {
+            uint32_t m = 0;
+            for (int qi = 0; qi < nq; ++qi) {
+                int16_t p0_pk = peaks_page[qi][0];
+                int16_t p1_pk = peaks_page[qi][1];
+                int16_t pmax  = (p1_pk > p0_pk) ? p1_pk : p0_pk;
+                if (!(hdr[qi].peak != INT16_MIN &&
+                      ((int32_t)pmax - (int32_t)hdr[qi].peak) < tau_idx28)) {
+                    m |= (1u << qi);
+                }
+            }
+            if (!m) continue;
+            page_active_mask = m;
+        }
+
+        const lut_v_page64_t *vp = &v_pool[phys];
+        for (int sub = 0; sub < 2; ++sub) {
+            if (__builtin_expect((ws->nevts[0] + nq > LUT_KV_SME2_I32_MAX_EVTS) ||
+                                 (ws->nevts[1] + nq > LUT_KV_SME2_I32_MAX_EVTS) ||
+                                 (ws->nevts[2] + nq > LUT_KV_SME2_I32_MAX_EVTS) ||
+                                 (ws->nevts[3] + nq > LUT_KV_SME2_I32_MAX_EVTS) ||
+                                 (ws->nextra[0] + nq > (LUT_KV_SME2_I32_MAX_BINS - LUT_KV_SME2_I32_PRIM_BINS)) ||
+                                 (ws->nextra[1] + nq > (LUT_KV_SME2_I32_MAX_BINS - LUT_KV_SME2_I32_PRIM_BINS)) ||
+                                 (ws->nextra[2] + nq > (LUT_KV_SME2_I32_MAX_BINS - LUT_KV_SME2_I32_PRIM_BINS)) ||
+                                 (ws->nextra[3] + nq > (LUT_KV_SME2_I32_MAX_BINS - LUT_KV_SME2_I32_PRIM_BINS)), 0)) {
+                if (any_dirty || any_evts) {
+                    i32_sme2_commit_supertile(ws, nq, any_dirty, active_bin, state, zt_v_lut);
+                } else {
+                    i32_sme2_reset_supertile_state(ws, nq, active_bin);
+                }
+                pages_queued = 0;
+                any_dirty    = 0;
+                any_evts     = 0;
+            }
+
+            i32_sme2_vexp_sub_t vx;
+            i32_sme2_expand_vexp_sub(vp, sub, &vx);
+            uint8_t bv = vx.blk_valid;
+
+            if (__builtin_expect(!bv, 0)) {
+                const uint8x16_t all = vdupq_n_u8(255);
+                for (int qi = 0; qi < nq; ++qi) {
+                    if (!(page_active_mask & (1u << qi))) continue;
+                    int16_t pk = peaks_page[qi][sub];
+                    if (has_tau && hdr[qi].peak != INT16_MIN && pk <= hdr[qi].peak &&
+                        ((int32_t)pk - (int32_t)hdr[qi].peak) < tau_idx28) {
+                        continue;
+                    }
+                    int ep = i32_sme2_update_hdr(&hdr[qi], pk);
+                    if (!has_tau && ep <= -47) continue;
+                    int16x8_t r = vdupq_n_s16((int16_t)hdr[qi].peak);
+                    const int16_t *sq = scores_page[qi] + 32 * sub;
+                    int16x8_t u0 = vqsubq_s16(vld1q_s16(sq +  0), r);
+                    int16x8_t u1 = vqsubq_s16(vld1q_s16(sq +  8), r);
+                    int16x8_t u2 = vqsubq_s16(vld1q_s16(sq + 16), r);
+                    int16x8_t u3 = vqsubq_s16(vld1q_s16(sq + 24), r);
+                    uint8x16_t lo = neon_weights16_idx28(&lut, u0, u1, (int16_t)(28 * ep - 58), all);
+                    uint8x16_t hi = neon_weights16_idx28(&lut, u2, u3, (int16_t)(28 * ep - 58), all);
+                    int sum = (int)vaddlvq_u8(vaddq_u8(lo, hi));
+                    if (has_tau && !sum) continue;
+                    i32_sme2_add_mass(&hdr[qi], sum, ep);
+                }
+                continue;
+            }
+
+            uint8_t *wg_ptrs[4];
+            uint32_t wg_offs[4];
+            uint32_t stage_wg = ws->wg_used;
+            for (int b = 0; b < 4; ++b) {
+                if (bv & (1u << b)) {
+                    wg_offs[b] = stage_wg;
+                    wg_ptrs[b] = ws->wg_arena + stage_wg;
+                    stage_wg  += job_bytes;
+                }
+            }
+
+            int      key_sub[4][LUT_KV_SME2_Q_TILE];
+            uint8_t  slot_sub[4][LUT_KV_SME2_Q_TILE];
+            uint16_t nz_sub[4]        = {0, 0, 0, 0};
+            uint8_t  written_quads[4] = {0, 0, 0, 0};
+            int      any_key_diff     = 0;
+
+            for (int qd = 0; qd < q_quads; ++qd) {
+                int qb = 4 * qd;
+                int lanes = (nq - qb < 4) ? (nq - qb) : 4;
+                uint32_t pact4 = (page_active_mask >> qb) & 0xFu;
+                i32_sme2_softpack_quad_sub(&scores_page[qb], &peaks_page[qb], sub, lanes,
+                                           pact4, has_tau, tau_idx28, &vx, &lut, hdr + qb,
+                                           wg_ptrs, w_stride, qd, q_quads, qb,
+                                           cur_key, &any_key_diff,
+                                           key_sub, slot_sub, nz_sub, written_quads);
+            }
+
+            if (q_quads > 1) {
+                for (int b = 0; b < 4; ++b) {
+                    if (nz_sub[b] && written_quads[b] != full_qmask) {
+                        uint8_t missing = (uint8_t)(full_qmask & ~written_quads[b]);
+                        while (missing) {
+                            int mqd = __builtin_ctz(missing);
+                            missing &= (uint8_t)(missing - 1u);
+                            uint8_t *zptr = wg_ptrs[b] + 16 * mqd;
+                            for (int g = 0; g < 8; ++g) vst1q_u8(zptr + g * w_stride, vzero8);
+                        }
+                    }
+                }
+            }
+
+            if (__builtin_expect(any_key_diff, 0)) {
+                for (int b = 0; b < 4; ++b) {
+                    if (!(bv & (1u << b))) continue;
+                    for (int qi = 0; qi < nq; ++qi) {
+                        uint8_t sl = slot_sub[b][qi];
+                        if (sl >= LUT_KV_I32_PV_BINS) continue;
+                        int ky = key_sub[b][qi];
+                        if (cur_key[qi][b][sl] != ky) {
+                            uint16_t cur_bid = active_bin[qi][b][sl];
+                            int is_dirty = (int)((ws->dirty_bmask[b][cur_bid >> 6] >> (cur_bid & 63)) & 1ULL);
+                            int ei = ws->nevts[b]++;
+                            ws->evts[b][ei].new_key = ky;
+                            ws->evts[b][ei].qi      = (uint8_t)qi;
+                            ws->evts[b][ei].sl      = sl;
+                            if (is_dirty) {
+                                ws->evts[b][ei].old_bin = cur_bid;
+                                uint16_t new_bid = (uint16_t)(LUT_KV_SME2_I32_PRIM_BINS + ws->nextra[b]++);
+                                active_bin[qi][b][sl]   = new_bid;
+                                ws->bin_owner[b][new_bid] = (uint16_t)((qi << 5) | sl);
+                            } else {
+                                ws->evts[b][ei].old_bin = 0xFFFFu;
+                            }
+                            cur_key[qi][b][sl] = ky;
+                            any_evts = 1;
+                        }
+                    }
+                }
+            }
+
+            for (int b = 0; b < 4; ++b) {
+                if (!(bv & (1u << b))) continue;
+                uint16_t nm = nz_sub[b];
+                if (!nm) continue;
+                int j = ws->njobs[b]++;
+                uint16_t *bj = ws->bin_id[b][j];
+                uint16_t m_iter = nm;
+                while (m_iter) {
+                    int qi = __builtin_ctz(m_iter);
+                    m_iter &= (uint16_t)(m_iter - 1u);
+                    uint16_t bid = active_bin[qi][b][slot_sub[b][qi]];
+                    bj[qi] = bid;
+                    ws->dirty_bmask[b][bid >> 6] |= (1ULL << (bid & 63));
+                }
+                uint32_t dst_off = ws->wg_used;
+                if (__builtin_expect(dst_off != wg_offs[b], 0)) {
+                    memmove(ws->wg_arena + dst_off, ws->wg_arena + wg_offs[b], job_bytes);
+                }
+                ws->wg_off[b][j]     = dst_off;
+                ws->vp_qs_pair[b][j] = (const uint8_t (*)[4][64])(&vp->qs[sub][2 * b]);
+                ws->nz_mask[b][j]    = nm;
+                ws->wg_used += job_bytes;
+                any_dirty    = 1;
+            }
+        }
+
+        pages_queued++;
+        if (pages_queued == max_sp) {
+            if (any_dirty || any_evts) {
+                i32_sme2_commit_supertile(ws, nq, any_dirty, active_bin, state, zt_v_lut);
+            }
+            pages_queued = 0;
+            any_dirty    = 0;
+            any_evts     = 0;
+        }
+    }
+
+    if (any_dirty || any_evts) {
+        i32_sme2_commit_supertile(ws, nq, any_dirty, active_bin, state, zt_v_lut);
+    }
+
+    for (int q = 0; q < nq; ++q) {
+        state[q].peak     = hdr[q].peak;
+        state[q].exponent = hdr[q].exponent;
+        state[q].phase    = hdr[q].phase;
+        state[q].den      = hdr[q].den;
+    }
+}
+#endif /* LUT_KV_SME2_BUILD */
 #endif
 
 #if LUT_KV_AVX512_BUILD
@@ -1012,6 +1688,12 @@ static void i32_dispatch_4q_pages(const lut_k_page64_t *k_pool,
             return;
         }
 #elif LUT_KV_NEON_BUILD
+#if LUT_KV_SME2_BUILD
+        if (i32_should_use_sme2(4, end - start, INT32_MIN)) {
+            i32_sme2_pages_nq(k_pool, v_pool, table, pq, 4, start, end, INT32_MIN, state);
+            return;
+        }
+#endif
         if (lut_kv_has_neon_dotprod()) {
             if (table) i32_neon_pages_paged(k_pool, v_pool, table, pq, start, end, state);
             else       i32_neon_pages_contig(k_pool, v_pool, pq, start, end, state);
@@ -1064,6 +1746,37 @@ static int decode_i32_allint_cache(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
     int tail_cnt   = cache->l_kv % LUT_KV_PAGE_TOKENS;
 
     int q_base = 0;
+#if LUT_KV_NEON_BUILD && LUT_KV_SME2_BUILD
+    while (full_pages > 0 && q_base < n_q) {
+        int tile_nq = (n_q - q_base < LUT_KV_SME2_Q_TILE) ? (n_q - q_base) : LUT_KV_SME2_Q_TILE;
+        if (!i32_should_use_sme2(tile_nq, full_pages, INT32_MIN)) break;
+        prepared_q_t pq[LUT_KV_SME2_Q_TILE];
+        static LUT_KV_SME2_TLS lut_i32_row_t state[LUT_KV_SME2_Q_TILE];
+        for (int q = 0; q < tile_nq; ++q) {
+            if (prepare_query_lut(cache, q_in + (size_t)(q_base + q) * LUT_KV_D_HEAD, scale, &pq[q])) {
+                return -1;
+            }
+            i32_row_init(&state[q]);
+        }
+        i32_sme2_pages_nq(cache->k_pages, cache->v_pages, NULL, pq, tile_nq,
+                          0, full_pages, INT32_MIN, state);
+        if (tail_cnt > 0) {
+            for (int tq = 0; tq < tile_nq; tq += 4) {
+                int sub_nq = (tile_nq - tq < 4) ? (tile_nq - tq) : 4;
+                i32_eval_page_scalar_nq(&cache->k_pages[full_pages], &cache->v_pages[full_pages],
+                                        pq + tq, sub_nq, tail_cnt, state + tq);
+            }
+        }
+        for (int q = 0; q < tile_nq; ++q) {
+            lut_kv_i32_partial_t part;
+            i32_export(&state[q], &part, total_pages);
+            if (lut_kv_i32_finalize(&part, 1, out + (size_t)(q_base + q) * LUT_KV_D_HEAD)) {
+                return -1;
+            }
+        }
+        q_base += tile_nq;
+    }
+#endif
     for (; q_base + 4 <= n_q; q_base += 4) {
         prepared_q_t pq[4];
         lut_i32_row_t state[4];
@@ -1144,6 +1857,25 @@ static void i32_paged_range_tiles(const lut_k_page64_t *k_pool,
                                   lut_kv_partial_t *parts) {
     const int32_t tau_idx28 = blasst_tau_to_idx28(tau_log2);
     int qb = 0;
+#if LUT_KV_NEON_BUILD && LUT_KV_SME2_BUILD
+    while (qb < n_q) {
+        int tile_nq = (n_q - qb < LUT_KV_SME2_Q_TILE) ? (n_q - qb) : LUT_KV_SME2_Q_TILE;
+        if (!i32_should_use_sme2(tile_nq, full_end - first_full, tau_idx28)) break;
+        static LUT_KV_SME2_TLS lut_i32_row_t state[LUT_KV_SME2_Q_TILE];
+        for (int q = 0; q < tile_nq; ++q) {
+            i32_row_init(&state[q]);
+            if (tau_idx28 > INT32_MIN && parts[qb + q].row_max > -INFINITY) {
+                (void)i32_update_row(&state[q], float_idx28_to_i16_sat(parts[qb + q].row_max * 28.0f));
+            }
+        }
+        i32_sme2_pages_nq(k_pool, v_pool, page_table, pq_arr + qb, tile_nq,
+                          first_full, full_end, tau_idx28, state);
+        for (int q = 0; q < tile_nq; ++q) {
+            i32_merge_into_fp_partial(&state[q], &parts[qb + q]);
+        }
+        qb += tile_nq;
+    }
+#endif
     for (; qb + 4 <= n_q; qb += 4) {
         lut_i32_row_t state[4];
         for (int q = 0; q < 4; ++q) i32_row_init(&state[q]);

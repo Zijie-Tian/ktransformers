@@ -349,7 +349,7 @@ static int decode_i8mm(const lut_kv_cache_t *cache,
         lut_kv_partial_t parts[LUT_KV_I8MM_Q_TILE];
         int nq = (n_q - base < LUT_KV_I8MM_Q_TILE) ? (n_q - base) : LUT_KV_I8MM_Q_TILE;
         for (int q = 0; q < nq; ++q) {
-            prepare_query_lut(cache, q_in + (size_t)(base + q) * LUT_KV_D_HEAD, scale, pq + q);
+            if (prepare_query_lut(cache, q_in + (size_t)(base + q) * LUT_KV_D_HEAD, scale, pq + q)) return -1;
             lut_kv_partial_init(parts + q);
         }
         i8mm_page_range(&src, pq, nq, 0, pages, tau, parts, prof);

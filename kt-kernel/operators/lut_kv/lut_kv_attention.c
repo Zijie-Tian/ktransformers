@@ -320,26 +320,18 @@ static inline int resolve_active_backend_for_call(int n_q, int n_pages, float ta
     if (__builtin_expect(mode != LUT_KV_BACKEND_AUTO, 0)) {
         return resolve_active_backend();
     }
-    if (n_q <= 1) {
-        if (lut_kv_has_i8mm())         return LUT_KV_BACKEND_ARMV86_I8MM;
-        if (lut_kv_has_neon_dotprod()) return LUT_KV_BACKEND_ARMV8_NEON;
-        return LUT_KV_BACKEND_SCALAR;
+    (void)n_pages;
+    (void)tau_log2;
+    if (n_q <= 1 && lut_kv_has_i8mm()) {
+        return LUT_KV_BACKEND_ARMV86_I8MM;
     }
-    if (tau_log2 > -INFINITY) {
-        if (lut_kv_has_sme2() &&
-            ((n_pages >= 256 && n_q >= 16) ||
-             (n_pages >= 1024 && n_q >= 8) ||
-             (n_pages >= 2048 && n_q >= 4))) {
-            return LUT_KV_BACKEND_SME2;
-        }
-        if (lut_kv_has_neon_dotprod()) return LUT_KV_BACKEND_ARMV8_NEON;
-    }
-    if (n_q == 2 && lut_kv_has_neon_dotprod()) {
-        return LUT_KV_BACKEND_ARMV8_NEON;
-    }
+    /* Note: All-integer `qk_i32 == 1` (`decode_i32_allint_cache` / `i32_paged_range_tiles`)
+     * dispatches directly to the zero-FP `i32_sme2_pages_nq` super-tile via `i32_should_use_sme2`
+     * for `n_q >= 7`. For the legacy FP16-scale / `prof != NULL` path (`qk_i32 == 0`), private
+     * 4.5 GHz NEON shared-V unpack avoids `SM=0 <-> SM=1` transitions on FP32 accumulators. */
+    if (lut_kv_has_neon_dotprod()) return LUT_KV_BACKEND_ARMV8_NEON;
     if (lut_kv_has_i8mm())         return LUT_KV_BACKEND_ARMV86_I8MM;
     if (lut_kv_has_sme2())         return LUT_KV_BACKEND_SME2;
-    if (lut_kv_has_neon_dotprod()) return LUT_KV_BACKEND_ARMV8_NEON;
     return LUT_KV_BACKEND_SCALAR;
 }
 
