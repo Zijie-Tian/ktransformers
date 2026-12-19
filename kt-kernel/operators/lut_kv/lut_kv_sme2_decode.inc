@@ -230,6 +230,18 @@ SME2_NEON_INLINE void sme2_neon_pack_4q_wg_compact(uint8x16_t wl0, uint8x16_t wl
     svusmopa_za32_u8_m(1, (pg_q), (pg8), _wh, vo_hi); \
 } while (0)
 
+/* Phase 3 (`qs_sme2` pre-permuted V-page layout): `LUTI4_x2` directly outputs
+ * `de.0 == ve_lo` and `de.1 == ve_hi` with ZERO `svuzp1_s8 / svuzp2_s8` permutes! */
+#define SME2_PV_STEP_DIRECT(pg8, pg_q, g4_imm, wl_v, wh_v, vp_e_ptr, vp_o_ptr) do { \
+    svuint8_t _wl = (wl_v), _wh = (wh_v); \
+    svint8x2_t de    = svluti4_lane_zt_s8_x2(0, svld1_vnum_u8((pg8), (vp_e_ptr), (g4_imm)), 0); \
+    svint8x2_t d_odd = svluti4_lane_zt_s8_x2(0, svld1_vnum_u8((pg8), (vp_o_ptr), (g4_imm)), 0); \
+    svusmopa_za32_u8_m(0, (pg_q), (pg8), _wl, svget2_s8(de,    0)); \
+    svusmopa_za32_u8_m(0, (pg_q), (pg8), _wh, svget2_s8(de,    1)); \
+    svusmopa_za32_u8_m(1, (pg_q), (pg8), _wl, svget2_s8(d_odd, 0)); \
+    svusmopa_za32_u8_m(1, (pg_q), (pg8), _wh, svget2_s8(d_odd, 1)); \
+} while (0)
+
 #define SME2_ACC_ROW(pg32, job, qi, re, ro) do { \
     svfloat32_t s = svdup_f32((job)->scale_q[(qi)]); \
     __asm__("" : "+w"(s)); \
@@ -462,158 +474,161 @@ static void sme2_flush_supertile_gt8(const sme2_supertile_queue_t *q_st,
     } \
 } while (0)
 
-LUT_KV_TARGET_SME2 __arm_locally_streaming __arm_new("za") __arm_new("zt0")
-static void sme2_i32_flush_supertile_le4(sme2_i32_supertile_ws_t *ws,
-                                         int nq,
-                                         const uint8_t zt_v_lut[64]) {
-    svbool_t pg8    = svptrue_b8();
-    svbool_t pg32   = svptrue_b32();
-    svbool_t pg_q   = svwhilelt_b8(0, nq * 4);
-    svint32_t zzero = svdup_s32(0);
-    svldr_zt(0, zt_v_lut);
-
-    for (int b = 0; b < 4; ++b) {
-        int njobs = ws->njobs[b];
-        if (njobs == 0) continue;
-        SME2_I32_CLEAR_DIRTY_BINS(pg32, zzero, ws, b);
-
-        for (int j = 0; j < njobs; ++j) {
-            uint16_t nm = ws->nz_mask[b][j];
-            if (!nm) continue;
-            SME2_I32_PREFETCH_V(ws, b, j, njobs);
-            const uint8_t *wg_base = ws->wg_arena + ws->wg_off[b][j];
-            const uint8_t *vp_e = &ws->vp_qs_pair[b][j][0][0][0];
-            const uint8_t *vp_o = &ws->vp_qs_pair[b][j][1][0][0];
-            svzero_za();
-            svuint8_t w0123 = svld1_vnum_u8(pg8, wg_base, 0);
-            svuint8_t w4567 = svld1_vnum_u8(pg8, wg_base, 1);
-            SME2_PV_STEP(pg8, pg_q, 0, w0123,                      w4567,                      vp_e, vp_o);
-            SME2_PV_STEP(pg8, pg_q, 1, svext_u8(w0123, w0123, 16), svext_u8(w4567, w4567, 16), vp_e, vp_o);
-            SME2_PV_STEP(pg8, pg_q, 2, svext_u8(w0123, w0123, 32), svext_u8(w4567, w4567, 32), vp_e, vp_o);
-            SME2_PV_STEP(pg8, pg_q, 3, svext_u8(w0123, w0123, 48), svext_u8(w4567, w4567, 48), vp_e, vp_o);
-
-            int32_t (*bins_b)[32] = ws->local_bins[b];
-            const uint16_t *bj = ws->bin_id[b][j];
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 0);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 1);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 2);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 3);
-        }
-    }
+#define DEFINE_SME2_I32_FLUSH_KERNELS(SUFFIX, STEP_MACRO) \
+LUT_KV_TARGET_SME2 __arm_locally_streaming __arm_new("za") __arm_new("zt0") \
+static void sme2_i32_flush_supertile_le4##SUFFIX(sme2_i32_supertile_ws_t *ws, \
+                                                 int nq, \
+                                                 const uint8_t zt_v_lut[64]) { \
+    svbool_t pg8    = svptrue_b8(); \
+    svbool_t pg32   = svptrue_b32(); \
+    svbool_t pg_q   = svwhilelt_b8(0, nq * 4); \
+    svint32_t zzero = svdup_s32(0); \
+    svldr_zt(0, zt_v_lut); \
+    for (int b = 0; b < 4; ++b) { \
+        int njobs = ws->njobs[b]; \
+        if (njobs == 0) continue; \
+        SME2_I32_CLEAR_DIRTY_BINS(pg32, zzero, ws, b); \
+        for (int j = 0; j < njobs; ++j) { \
+            uint16_t nm = ws->nz_mask[b][j]; \
+            if (!nm) continue; \
+            SME2_I32_PREFETCH_V(ws, b, j, njobs); \
+            const uint8_t *wg_base = ws->wg_arena + ws->wg_off[b][j]; \
+            const uint8_t *vp_e = &ws->vp_qs_pair[b][j][0][0][0]; \
+            const uint8_t *vp_o = &ws->vp_qs_pair[b][j][1][0][0]; \
+            svzero_za(); \
+            svuint8_t w0123 = svld1_vnum_u8(pg8, wg_base, 0); \
+            svuint8_t w4567 = svld1_vnum_u8(pg8, wg_base, 1); \
+            STEP_MACRO(pg8, pg_q, 0, w0123,                      w4567,                      vp_e, vp_o); \
+            STEP_MACRO(pg8, pg_q, 1, svext_u8(w0123, w0123, 16), svext_u8(w4567, w4567, 16), vp_e, vp_o); \
+            STEP_MACRO(pg8, pg_q, 2, svext_u8(w0123, w0123, 32), svext_u8(w4567, w4567, 32), vp_e, vp_o); \
+            STEP_MACRO(pg8, pg_q, 3, svext_u8(w0123, w0123, 48), svext_u8(w4567, w4567, 48), vp_e, vp_o); \
+            int32_t (*bins_b)[32] = ws->local_bins[b]; \
+            const uint16_t *bj = ws->bin_id[b][j]; \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 0); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 1); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 2); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 3); \
+        } \
+    } \
+} \
+\
+LUT_KV_TARGET_SME2 __arm_locally_streaming __arm_new("za") __arm_new("zt0") \
+static void sme2_i32_flush_supertile_le8##SUFFIX(sme2_i32_supertile_ws_t *ws, \
+                                                 int nq, \
+                                                 const uint8_t zt_v_lut[64]) { \
+    svbool_t pg8    = svptrue_b8(); \
+    svbool_t pg32   = svptrue_b32(); \
+    svbool_t pg_q   = svwhilelt_b8(0, nq * 4); \
+    svint32_t zzero = svdup_s32(0); \
+    svldr_zt(0, zt_v_lut); \
+    for (int b = 0; b < 4; ++b) { \
+        int njobs = ws->njobs[b]; \
+        if (njobs == 0) continue; \
+        SME2_I32_CLEAR_DIRTY_BINS(pg32, zzero, ws, b); \
+        for (int j = 0; j < njobs; ++j) { \
+            uint16_t nm = ws->nz_mask[b][j]; \
+            if (!nm) continue; \
+            SME2_I32_PREFETCH_V(ws, b, j, njobs); \
+            const uint8_t *wg_base = ws->wg_arena + ws->wg_off[b][j]; \
+            const uint8_t *vp_e = &ws->vp_qs_pair[b][j][0][0][0]; \
+            const uint8_t *vp_o = &ws->vp_qs_pair[b][j][1][0][0]; \
+            svzero_za(); \
+            { \
+                svuint8_t w01 = svld1_vnum_u8(pg8, wg_base, 0); \
+                svuint8_t w45 = svld1_vnum_u8(pg8, wg_base, 2); \
+                STEP_MACRO(pg8, pg_q, 0, w01,                    w45,                    vp_e, vp_o); \
+                STEP_MACRO(pg8, pg_q, 1, svext_u8(w01, w01, 32), svext_u8(w45, w45, 32), vp_e, vp_o); \
+            } \
+            { \
+                svuint8_t w23 = svld1_vnum_u8(pg8, wg_base, 1); \
+                svuint8_t w67 = svld1_vnum_u8(pg8, wg_base, 3); \
+                STEP_MACRO(pg8, pg_q, 2, w23,                    w67,                    vp_e, vp_o); \
+                STEP_MACRO(pg8, pg_q, 3, svext_u8(w23, w23, 32), svext_u8(w67, w67, 32), vp_e, vp_o); \
+            } \
+            int32_t (*bins_b)[32] = ws->local_bins[b]; \
+            const uint16_t *bj = ws->bin_id[b][j]; \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 0); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 1); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 2); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 3); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 4); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 5); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 6); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 7); \
+        } \
+    } \
+} \
+\
+LUT_KV_TARGET_SME2 __arm_locally_streaming __arm_new("za") __arm_new("zt0") \
+static void sme2_i32_flush_supertile_gt8##SUFFIX(sme2_i32_supertile_ws_t *ws, \
+                                                 int nq, \
+                                                 const uint8_t zt_v_lut[64]) { \
+    svbool_t pg8    = svptrue_b8(); \
+    svbool_t pg32   = svptrue_b32(); \
+    svbool_t pg_q   = svwhilelt_b8(0, nq * 4); \
+    svint32_t zzero = svdup_s32(0); \
+    svldr_zt(0, zt_v_lut); \
+    for (int b = 0; b < 4; ++b) { \
+        int njobs = ws->njobs[b]; \
+        if (njobs == 0) continue; \
+        SME2_I32_CLEAR_DIRTY_BINS(pg32, zzero, ws, b); \
+        for (int j = 0; j < njobs; ++j) { \
+            uint16_t nm = ws->nz_mask[b][j]; \
+            if (!nm) continue; \
+            SME2_I32_PREFETCH_V(ws, b, j, njobs); \
+            const uint8_t *wg_base = ws->wg_arena + ws->wg_off[b][j]; \
+            const uint8_t *vp_e = &ws->vp_qs_pair[b][j][0][0][0]; \
+            const uint8_t *vp_o = &ws->vp_qs_pair[b][j][1][0][0]; \
+            svzero_za(); \
+            STEP_MACRO(pg8, pg_q, 0, svld1_vnum_u8(pg8, wg_base, 0), svld1_vnum_u8(pg8, wg_base, 4), vp_e, vp_o); \
+            STEP_MACRO(pg8, pg_q, 1, svld1_vnum_u8(pg8, wg_base, 1), svld1_vnum_u8(pg8, wg_base, 5), vp_e, vp_o); \
+            STEP_MACRO(pg8, pg_q, 2, svld1_vnum_u8(pg8, wg_base, 2), svld1_vnum_u8(pg8, wg_base, 6), vp_e, vp_o); \
+            STEP_MACRO(pg8, pg_q, 3, svld1_vnum_u8(pg8, wg_base, 3), svld1_vnum_u8(pg8, wg_base, 7), vp_e, vp_o); \
+            int32_t (*bins_b)[32] = ws->local_bins[b]; \
+            const uint16_t *bj = ws->bin_id[b][j]; \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  0); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  1); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  2); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  3); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  4); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  5); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  6); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  7); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  8); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  9); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 10); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 11); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 12); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 13); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 14); \
+            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 15); \
+        } \
+    } \
 }
 
-LUT_KV_TARGET_SME2 __arm_locally_streaming __arm_new("za") __arm_new("zt0")
-static void sme2_i32_flush_supertile_le8(sme2_i32_supertile_ws_t *ws,
-                                         int nq,
-                                         const uint8_t zt_v_lut[64]) {
-    svbool_t pg8    = svptrue_b8();
-    svbool_t pg32   = svptrue_b32();
-    svbool_t pg_q   = svwhilelt_b8(0, nq * 4);
-    svint32_t zzero = svdup_s32(0);
-    svldr_zt(0, zt_v_lut);
+DEFINE_SME2_I32_FLUSH_KERNELS(_uzp,    SME2_PV_STEP)
+DEFINE_SME2_I32_FLUSH_KERNELS(_direct, SME2_PV_STEP_DIRECT)
 
-    for (int b = 0; b < 4; ++b) {
-        int njobs = ws->njobs[b];
-        if (njobs == 0) continue;
-        SME2_I32_CLEAR_DIRTY_BINS(pg32, zzero, ws, b);
-
-        for (int j = 0; j < njobs; ++j) {
-            uint16_t nm = ws->nz_mask[b][j];
-            if (!nm) continue;
-            SME2_I32_PREFETCH_V(ws, b, j, njobs);
-            const uint8_t *wg_base = ws->wg_arena + ws->wg_off[b][j];
-            const uint8_t *vp_e = &ws->vp_qs_pair[b][j][0][0][0];
-            const uint8_t *vp_o = &ws->vp_qs_pair[b][j][1][0][0];
-            svzero_za();
-            {
-                svuint8_t w01 = svld1_vnum_u8(pg8, wg_base, 0);
-                svuint8_t w45 = svld1_vnum_u8(pg8, wg_base, 2);
-                SME2_PV_STEP(pg8, pg_q, 0, w01,                    w45,                    vp_e, vp_o);
-                SME2_PV_STEP(pg8, pg_q, 1, svext_u8(w01, w01, 32), svext_u8(w45, w45, 32), vp_e, vp_o);
-            }
-            {
-                svuint8_t w23 = svld1_vnum_u8(pg8, wg_base, 1);
-                svuint8_t w67 = svld1_vnum_u8(pg8, wg_base, 3);
-                SME2_PV_STEP(pg8, pg_q, 2, w23,                    w67,                    vp_e, vp_o);
-                SME2_PV_STEP(pg8, pg_q, 3, svext_u8(w23, w23, 32), svext_u8(w67, w67, 32), vp_e, vp_o);
-            }
-
-            int32_t (*bins_b)[32] = ws->local_bins[b];
-            const uint16_t *bj = ws->bin_id[b][j];
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 0);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 1);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 2);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 3);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 4);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 5);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 6);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 7);
-        }
-    }
-}
-
-LUT_KV_TARGET_SME2 __arm_locally_streaming __arm_new("za") __arm_new("zt0")
-static void sme2_i32_flush_supertile_gt8(sme2_i32_supertile_ws_t *ws,
-                                         int nq,
-                                         const uint8_t zt_v_lut[64]) {
-    svbool_t pg8    = svptrue_b8();
-    svbool_t pg32   = svptrue_b32();
-    svbool_t pg_q   = svwhilelt_b8(0, nq * 4);
-    svint32_t zzero = svdup_s32(0);
-    svldr_zt(0, zt_v_lut);
-
-    for (int b = 0; b < 4; ++b) {
-        int njobs = ws->njobs[b];
-        if (njobs == 0) continue;
-        SME2_I32_CLEAR_DIRTY_BINS(pg32, zzero, ws, b);
-
-        for (int j = 0; j < njobs; ++j) {
-            uint16_t nm = ws->nz_mask[b][j];
-            if (!nm) continue;
-            SME2_I32_PREFETCH_V(ws, b, j, njobs);
-            const uint8_t *wg_base = ws->wg_arena + ws->wg_off[b][j];
-            const uint8_t *vp_e = &ws->vp_qs_pair[b][j][0][0][0];
-            const uint8_t *vp_o = &ws->vp_qs_pair[b][j][1][0][0];
-            svzero_za();
-
-            SME2_PV_STEP(pg8, pg_q, 0, svld1_vnum_u8(pg8, wg_base, 0), svld1_vnum_u8(pg8, wg_base, 4), vp_e, vp_o);
-            SME2_PV_STEP(pg8, pg_q, 1, svld1_vnum_u8(pg8, wg_base, 1), svld1_vnum_u8(pg8, wg_base, 5), vp_e, vp_o);
-            SME2_PV_STEP(pg8, pg_q, 2, svld1_vnum_u8(pg8, wg_base, 2), svld1_vnum_u8(pg8, wg_base, 6), vp_e, vp_o);
-            SME2_PV_STEP(pg8, pg_q, 3, svld1_vnum_u8(pg8, wg_base, 3), svld1_vnum_u8(pg8, wg_base, 7), vp_e, vp_o);
-
-            int32_t (*bins_b)[32] = ws->local_bins[b];
-            const uint16_t *bj = ws->bin_id[b][j];
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  0);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  1);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  2);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  3);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  4);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  5);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  6);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  7);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  8);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm,  9);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 10);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 11);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 12);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 13);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 14);
-            SME2_I32_ACC_LOCAL_BIN(pg32, zzero, bins_b, bj, nm, 15);
-        }
-    }
-}
-
+#undef DEFINE_SME2_I32_FLUSH_KERNELS
 #undef SME2_I32_PREFETCH_V
 #undef SME2_I32_CLEAR_DIRTY_BINS
 #undef SME2_I32_ACC_LOCAL_BIN
+#undef SME2_PV_STEP_DIRECT
 #undef SME2_PV_STEP
 
 static inline void sme2_i32_flush_supertile_dispatch(sme2_i32_supertile_ws_t *ws,
                                                      int nq,
-                                                     const uint8_t zt_v_lut[64]) {
-    if (nq <= 4)      sme2_i32_flush_supertile_le4(ws, nq, zt_v_lut);
-    else if (nq <= 8) sme2_i32_flush_supertile_le8(ws, nq, zt_v_lut);
-    else              sme2_i32_flush_supertile_gt8(ws, nq, zt_v_lut);
+                                                     const uint8_t zt_v_lut[64],
+                                                     int v_sme2_layout) {
+    if (v_sme2_layout) {
+        if (nq <= 4)      sme2_i32_flush_supertile_le4_direct(ws, nq, zt_v_lut);
+        else if (nq <= 8) sme2_i32_flush_supertile_le8_direct(ws, nq, zt_v_lut);
+        else              sme2_i32_flush_supertile_gt8_direct(ws, nq, zt_v_lut);
+    } else {
+        if (nq <= 4)      sme2_i32_flush_supertile_le4_uzp(ws, nq, zt_v_lut);
+        else if (nq <= 8) sme2_i32_flush_supertile_le8_uzp(ws, nq, zt_v_lut);
+        else              sme2_i32_flush_supertile_gt8_uzp(ws, nq, zt_v_lut);
+    }
 }
 
 /* ============================================================================

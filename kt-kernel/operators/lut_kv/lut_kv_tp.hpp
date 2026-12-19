@@ -363,6 +363,23 @@ class LUT_KV_TP {
 
     const char* dis_int = std::getenv("LUT_KV_DISABLE_INT");
     use_int_nf2 = (!is_nf1) && !(dis_int != nullptr && dis_int[0] == '1');
+    const char* env_v_sme2 = std::getenv("LUT_KV_SME2_V");
+    const char* dis_v_sme2 = std::getenv("LUT_KV_DISABLE_SME2_V");
+    if (use_int_nf2 && (lut_kv_has_sme2() != 0)) {
+      if (dis_v_sme2 != nullptr && dis_v_sme2[0] == '1') {
+        use_sme2_v_layout = false;
+      } else if (env_v_sme2 != nullptr && env_v_sme2[0] != '\0') {
+        use_sme2_v_layout = (env_v_sme2[0] != '0');
+      } else {
+        /* Enable Phase 3 zero-UZP V layout automatically whenever SME2 executes the
+         * majority of KV shards (`local_threads <= 1` or full-tile `gqa_ratio >= 12`);
+         * keep canonical V layout when 5 out of 6 P-cores run 128-bit NEON (`gqa_ratio < 12`
+         * at `local_threads > 1`) so NEON co-workers pay zero extra `vzip` ops. */
+        use_sme2_v_layout = (local_threads <= 1 || gqa_ratio >= 12);
+      }
+    } else {
+      use_sme2_v_layout = false;
+    }
 
     calibs.resize(total_heads);
     has_calib.assign(total_heads, 0);
@@ -603,7 +620,11 @@ class LUT_KV_TP {
       }
 
       kt_lut_kv::gather_head_rows_to_f32(v_in, config.kv_head_num, global_hk, in_off, cnt, dtype, page_buf);
-      lut_kv_pack_v_page64_range(page_buf, start_tok, cnt, 0, v_page_ptr(h_idx, phys_sp));
+      if (use_sme2_v_layout) {
+        lut_kv_pack_v_page64_sme2_range(page_buf, start_tok, cnt, 0, v_page_ptr(h_idx, phys_sp));
+      } else {
+        lut_kv_pack_v_page64_range(page_buf, start_tok, cnt, 0, v_page_ptr(h_idx, phys_sp));
+      }
     };
 
     if (total_tasks > 1 && local_threads > 1) {
@@ -774,6 +795,7 @@ class LUT_KV_TP {
       if (lut_kv_prepare_q_nf2_i32(cp, q_ptr, scale, head_k_frac[h_idx], pq) != 0) {
         throw std::domain_error("LUT_KV_TP::prepare_q_head: non-finite or out-of-range query");
       }
+      pq->v_sme2_layout = use_sme2_v_layout ? 1u : 0u;
     } else {
       lut_kv_prepare_q_kbits(cp, q_ptr, scale, config.k_bits, pq);
     }
@@ -1313,6 +1335,7 @@ class LUT_KV_TP {
   std::atomic<uint64_t> prof_groups_skipped{0};
 
   bool use_int_nf2 = false;
+  bool use_sme2_v_layout = false;
   std::vector<int> layer_kv_len;
   std::vector<lut_kv_calib_t> calibs;
   std::vector<uint8_t> has_calib;

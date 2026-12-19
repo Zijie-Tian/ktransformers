@@ -133,6 +133,7 @@ typedef struct {
     int                 residual_k;  /* K flush unit / FP16 residual window (default 128; 0=none)*/
     int16_t             qk_i32;       /* Opt-in fixed point NF2 scales */
     int16_t             k_frac;       /* h = fixed_scales[b][t] * 2^(-k_frac) */
+    int16_t             v_sme2_layout;/* 1 when v_pages use Phase 3 SME2 zero-UZP nibble layout */
 } lut_kv_cache_t;
 
 /* Optional runtime telemetry for BLASST pruning & timing breakdown. */
@@ -318,7 +319,8 @@ typedef struct {
     int16_t qk_i32_w[4];           /* Query multipliers for converted NF2 pages */
     int32_t qk_i32_shift;          /* Positive shared fractional bits, or 0 for FP16 pages */
     int16_t qk_k_frac;             /* Fixed-point binary exponent of K `fixed_scales` */
-    uint8_t _pad[26];
+    uint8_t v_sme2_layout;         /* 1 when target V pages use Phase 3 SME2 zero-UZP layout */
+    uint8_t _pad[25];
 } lut_kv_prepared_q_t;
 
 /* Prepare one query for the corresponding cache, including its scale encoding.
@@ -412,6 +414,19 @@ int lut_kv_pack_v_page64_range(const float * LUT_KV_RESTRICT v_rows,
                                int count,
                                int mse_scale_search,
                                lut_v_page64_t * LUT_KV_RESTRICT dst);
+
+/* Repack an existing canonical 64-token V page in-place into Phase 3 SME2 zero-UZP
+ * nibble layout (`qs_sme2`, preserving `4352 B = 4.25 bpw`). */
+int lut_kv_repack_v_page64_to_sme2(lut_v_page64_t * LUT_KV_RESTRICT vp);
+
+/* Pack `count` (`1..64 - start_tok`) raw V rows directly into slots `[start_tok .. start_tok + count)`
+ * of `dst` in Phase 3 SME2 zero-UZP nibble layout (`qs_sme2`).
+ * Zero-initializes `dst` when `start_tok == 0`; preserves `[0 .. start_tok)` otherwise. */
+int lut_kv_pack_v_page64_sme2_range(const float * LUT_KV_RESTRICT v_rows,
+                                    int start_tok,
+                                    int count,
+                                    int mse_scale_search,
+                                    lut_v_page64_t * LUT_KV_RESTRICT dst);
 
 /* Pack `n_sink` (`0..LUT_KV_MAX_SINK`) raw K rows into FP16-rounded raw sink buffer. */
 int lut_kv_pack_sink_k(const float * LUT_KV_RESTRICT k_rows,

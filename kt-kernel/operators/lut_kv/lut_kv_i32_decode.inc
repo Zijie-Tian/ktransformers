@@ -284,6 +284,7 @@ static void i32_eval_page_scalar_nq(const lut_k_page64_t * LUT_KV_RESTRICT kp,
                                     int nq,
                                     int page_cnt,
                                     lut_i32_row_t * LUT_KV_RESTRICT state) {
+    const int v_sme2 = (pq[0].v_sme2_layout != 0);
     if (page_cnt <= 0) return;
     int cnt_arr[2] = {
         page_cnt < 32 ? page_cnt : 32,
@@ -353,12 +354,27 @@ static void i32_eval_page_scalar_nq(const lut_k_page64_t * LUT_KV_RESTRICT kp,
                         int32_t acc_i32 = 0;
                         for (int g4 = 0; g4 < 4; ++g4) {
                             const uint8_t *qvec = vp->qs[sub][dp][g4];
-                            for (int k4 = 0; k4 < 4; ++k4) {
-                                uint8_t byte  = qvec[4 * c + k4];
-                                int8_t  tv_lo = k_lut_s8_twice[byte & 0x0Fu];
-                                int8_t  tv_hi = k_lut_s8_twice[(byte >> 4) & 0x0Fu];
-                                acc_i32 += (int32_t)pv_u8[4 * g4 + k4] * (int32_t)tv_lo;
-                                acc_i32 += (int32_t)pv_u8[16 + 4 * g4 + k4] * (int32_t)tv_hi;
+                            if (!v_sme2) {
+                                for (int k4 = 0; k4 < 4; ++k4) {
+                                    uint8_t byte  = qvec[4 * c + k4];
+                                    int8_t  tv_lo = k_lut_s8_twice[byte & 0x0Fu];
+                                    int8_t  tv_hi = k_lut_s8_twice[(byte >> 4) & 0x0Fu];
+                                    acc_i32 += (int32_t)pv_u8[4 * g4 + k4] * (int32_t)tv_lo;
+                                    acc_i32 += (int32_t)pv_u8[16 + 4 * g4 + k4] * (int32_t)tv_hi;
+                                }
+                            } else {
+                                uint8_t b_lo01 = qvec[2 * c + 0];
+                                uint8_t b_lo23 = qvec[2 * c + 1];
+                                uint8_t b_hi01 = qvec[32 + 2 * c + 0];
+                                uint8_t b_hi23 = qvec[32 + 2 * c + 1];
+                                acc_i32 += (int32_t)pv_u8[4 * g4 + 0]      * (int32_t)k_lut_s8_twice[b_lo01 & 0x0Fu];
+                                acc_i32 += (int32_t)pv_u8[4 * g4 + 1]      * (int32_t)k_lut_s8_twice[(b_lo01 >> 4) & 0x0Fu];
+                                acc_i32 += (int32_t)pv_u8[4 * g4 + 2]      * (int32_t)k_lut_s8_twice[b_lo23 & 0x0Fu];
+                                acc_i32 += (int32_t)pv_u8[4 * g4 + 3]      * (int32_t)k_lut_s8_twice[(b_lo23 >> 4) & 0x0Fu];
+                                acc_i32 += (int32_t)pv_u8[16 + 4 * g4 + 0] * (int32_t)k_lut_s8_twice[b_hi01 & 0x0Fu];
+                                acc_i32 += (int32_t)pv_u8[16 + 4 * g4 + 1] * (int32_t)k_lut_s8_twice[(b_hi01 >> 4) & 0x0Fu];
+                                acc_i32 += (int32_t)pv_u8[16 + 4 * g4 + 2] * (int32_t)k_lut_s8_twice[b_hi23 & 0x0Fu];
+                                acc_i32 += (int32_t)pv_u8[16 + 4 * g4 + 3] * (int32_t)k_lut_s8_twice[(b_hi23 >> 4) & 0x0Fu];
                             }
                         }
                         dst[half * 16 + c] += acc_i32;
@@ -475,6 +491,49 @@ static void i32_neon_dot(const uint8_t qs[4][64], int8x16_t table,
     }
 }
 
+LUT_KV_TARGET_NEON __attribute__((noinline))
+static void i32_neon_dot_v_sme2(const uint8_t qs[4][64], int8x16_t table,
+                                int8x16_t w[4][2], int32_t *dst[4], int offset) {
+    const uint8x16_t m15 = vdupq_n_u8(15);
+    for (int j = 0; j < 16; j += 8) {
+        int32x4_t a0[4], a1[4];
+        for (int q = 0; q < 4; ++q) {
+            a0[q] = vld1q_s32(dst[q] + offset + j);
+            a1[q] = vld1q_s32(dst[q] + offset + j + 4);
+        }
+        #pragma GCC unroll 4
+        for (int k = 0; k < 4; ++k) {
+            uint8x16_t bl = vld1q_u8(qs[k] + 2 * j);
+            uint8x16_t bh = vld1q_u8(qs[k] + 32 + 2 * j);
+            int8x16_t el = vqtbl1q_s8(table, vandq_u8(bl, m15));
+            int8x16_t ol = vqtbl1q_s8(table, vshrq_n_u8(bl, 4));
+            int8x16_t lo0 = vzip1q_s8(el, ol);
+            int8x16_t lo1 = vzip2q_s8(el, ol);
+            int8x16_t eh = vqtbl1q_s8(table, vandq_u8(bh, m15));
+            int8x16_t oh = vqtbl1q_s8(table, vshrq_n_u8(bh, 4));
+            int8x16_t hi0 = vzip1q_s8(eh, oh);
+            int8x16_t hi1 = vzip2q_s8(eh, oh);
+            for (int q = 0; q < 4; ++q) {
+                int8x16_t wl = w[q][0], wh = w[q][1];
+                switch (k) {
+#define I32_DOT8(i) case i: \
+                    a0[q] = vdotq_laneq_s32(a0[q], lo0, wl, i); \
+                    a1[q] = vdotq_laneq_s32(a1[q], lo1, wl, i); \
+                    a0[q] = vdotq_laneq_s32(a0[q], hi0, wh, i); \
+                    a1[q] = vdotq_laneq_s32(a1[q], hi1, wh, i); \
+                    break
+                    I32_DOT8(0); I32_DOT8(1); I32_DOT8(2); I32_DOT8(3);
+#undef I32_DOT8
+                }
+            }
+        }
+        for (int q = 0; q < 4; ++q) {
+            vst1q_s32(dst[q] + offset + j,     a0[q]);
+            vst1q_s32(dst[q] + offset + j + 4, a1[q]);
+        }
+    }
+}
+
 static inline LUT_KV_TARGET_NEON __attribute__((always_inline))
 void i32_neon_pages_core(const lut_k_page64_t *k_pool,
                                      const lut_v_page64_t *v_pool,
@@ -490,6 +549,7 @@ void i32_neon_pages_core(const lut_k_page64_t *k_pool,
     };
     const int8x16_t v_table = vld1q_s8(k_lut_s8_twice);
     const uint8x16_t all = vdupq_n_u8(255);
+    const int v_sme2 = (pq[0].v_sme2_layout != 0);
     for (int p = start; p < end; ++p) {
         if (p + 2 < end) {
             int pf = use_table ? (int)table[p + 2] : (p + 2);
@@ -535,8 +595,13 @@ void i32_neon_pages_core(const lut_k_page64_t *k_pool,
                     w[q][1] = vreinterpretq_s8_u8(neon_weights16_idx28(&lut, a[2], a[3], (int16_t)(28 * et - 58), all));
                     dst[q]  = i32_get_bin_neon(&state[q], b, et);
                 }
-                i32_neon_dot(v->qs[sub][2 * b], v_table, w, dst, 0);
-                i32_neon_dot(v->qs[sub][2 * b + 1], v_table, w, dst, 16);
+                if (__builtin_expect(v_sme2, 1)) {
+                    i32_neon_dot_v_sme2(v->qs[sub][2 * b],     v_table, w, dst, 0);
+                    i32_neon_dot_v_sme2(v->qs[sub][2 * b + 1], v_table, w, dst, 16);
+                } else {
+                    i32_neon_dot(v->qs[sub][2 * b],     v_table, w, dst, 0);
+                    i32_neon_dot(v->qs[sub][2 * b + 1], v_table, w, dst, 16);
+                }
             }
         }
     }
@@ -604,6 +669,45 @@ static void i32_neon_dot_nb(const uint8_t qs[4][64], int8x16_t table,
     }
 }
 
+LUT_KV_TARGET_NEON __attribute__((noinline))
+static void i32_neon_dot_nb_v_sme2(const uint8_t qs[4][64], int8x16_t table,
+                                   const int8x16_t *w_lo, const int8x16_t *w_hi,
+                                   int32_t * const *dst, int nb, int offset) {
+    const uint8x16_t m15 = vdupq_n_u8(15);
+    for (int c = 0; c < 16; c += 8) {
+        int8x16_t lo_a[4], lo_b[4], hi_a[4], hi_b[4];
+        #pragma GCC unroll 4
+        for (int g = 0; g < 4; ++g) {
+            uint8x16_t bl = vld1q_u8(qs[g] + 2 * c);
+            uint8x16_t bh = vld1q_u8(qs[g] + 32 + 2 * c);
+            int8x16_t el = vqtbl1q_s8(table, vandq_u8(bl, m15));
+            int8x16_t ol = vqtbl1q_s8(table, vshrq_n_u8(bl, 4));
+            lo_a[g] = vzip1q_s8(el, ol);
+            lo_b[g] = vzip2q_s8(el, ol);
+            int8x16_t eh = vqtbl1q_s8(table, vandq_u8(bh, m15));
+            int8x16_t oh = vqtbl1q_s8(table, vshrq_n_u8(bh, 4));
+            hi_a[g] = vzip1q_s8(eh, oh);
+            hi_b[g] = vzip2q_s8(eh, oh);
+        }
+
+        for (int qi = 0; qi < nb; ++qi) {
+            int32x4_t a0 = vld1q_s32(dst[qi] + offset + c);
+            int32x4_t a1 = vld1q_s32(dst[qi] + offset + c + 4);
+            int8x16_t wlo = w_lo[qi], whi = w_hi[qi];
+            a0 = vdotq_laneq_s32(a0, lo_a[0], wlo, 0); a1 = vdotq_laneq_s32(a1, lo_b[0], wlo, 0);
+            a0 = vdotq_laneq_s32(a0, hi_a[0], whi, 0); a1 = vdotq_laneq_s32(a1, hi_b[0], whi, 0);
+            a0 = vdotq_laneq_s32(a0, lo_a[1], wlo, 1); a1 = vdotq_laneq_s32(a1, lo_b[1], wlo, 1);
+            a0 = vdotq_laneq_s32(a0, hi_a[1], whi, 1); a1 = vdotq_laneq_s32(a1, hi_b[1], whi, 1);
+            a0 = vdotq_laneq_s32(a0, lo_a[2], wlo, 2); a1 = vdotq_laneq_s32(a1, lo_b[2], wlo, 2);
+            a0 = vdotq_laneq_s32(a0, hi_a[2], whi, 2); a1 = vdotq_laneq_s32(a1, hi_b[2], whi, 2);
+            a0 = vdotq_laneq_s32(a0, lo_a[3], wlo, 3); a1 = vdotq_laneq_s32(a1, lo_b[3], wlo, 3);
+            a0 = vdotq_laneq_s32(a0, hi_a[3], whi, 3); a1 = vdotq_laneq_s32(a1, hi_b[3], whi, 3);
+            vst1q_s32(dst[qi] + offset + c,     a0);
+            vst1q_s32(dst[qi] + offset + c + 4, a1);
+        }
+    }
+}
+
 /* General 1..4Q NEON all-integer page loop supporting both trailing non-4Q tiles
  * (`tau_idx28 == INT32_MIN`) and BLASST dynamic block pruning (`tau_idx28 > INT32_MIN`).
  * When seeded for BLASST Split-KV, initialize `state[q]` via `i32_update_row(&state[q], seed_peak)`
@@ -625,6 +729,7 @@ static void i32_neon_pages_nq(const lut_k_page64_t *k_pool,
     const int8x16_t v_table = vld1q_s8(k_lut_s8_twice);
     const uint8x16_t all = vdupq_n_u8(255);
     const int has_tau = (tau_idx28 > INT32_MIN);
+    const int v_sme2 = (pq[0].v_sme2_layout != 0);
 
     for (int p = start; p < end; ++p) {
         if (p + 2 < end) {
@@ -713,8 +818,13 @@ static void i32_neon_pages_nq(const lut_k_page64_t *k_pool,
                     ++nb;
                 }
                 if (nb == 0) continue;
-                i32_neon_dot_nb(v->qs[sub][2 * b],     v_table, w_lo, w_hi, dst, nb, 0);
-                i32_neon_dot_nb(v->qs[sub][2 * b + 1], v_table, w_lo, w_hi, dst, nb, 16);
+                if (__builtin_expect(v_sme2, 1)) {
+                    i32_neon_dot_nb_v_sme2(v->qs[sub][2 * b],     v_table, w_lo, w_hi, dst, nb, 0);
+                    i32_neon_dot_nb_v_sme2(v->qs[sub][2 * b + 1], v_table, w_lo, w_hi, dst, nb, 16);
+                } else {
+                    i32_neon_dot_nb(v->qs[sub][2 * b],     v_table, w_lo, w_hi, dst, nb, 0);
+                    i32_neon_dot_nb(v->qs[sub][2 * b + 1], v_table, w_lo, w_hi, dst, nb, 16);
+                }
             }
         }
     }
@@ -723,16 +833,17 @@ static void i32_neon_pages_nq(const lut_k_page64_t *k_pool,
 #if LUT_KV_SME2_BUILD
 static volatile int g_i32_sme2_auto_leases = 0;
 
-static inline int i32_try_acquire_sme2(int nq, int n_pages, int32_t tau_idx28, int *leased_out) {
+static inline int i32_try_acquire_sme2(int nq, int n_pages, int32_t tau_idx28, int v_sme2, int *leased_out) {
     *leased_out = 0;
-    if (nq < 2 || n_pages < 2 || !lut_kv_has_sme2()) return 0;
+    if (nq < 2 || n_pages < 1 || !lut_kv_has_sme2()) return 0;
     int mode = get_configured_backend_mode();
     if (__builtin_expect(mode != LUT_KV_BACKEND_AUTO, 0)) {
         return (mode == LUT_KV_BACKEND_SME2) ? 1 : 0;
     }
     if (n_pages < 8) return 0;
     const int has_tau = (tau_idx28 > INT32_MIN);
-    if (has_tau ? (nq < 3) : (nq < 5)) return 0;
+    const int min_nq  = (has_tau || v_sme2) ? 3 : 5;
+    if (nq < min_nq) return 0;
 
     /* Apple M4 Max cluster co-scheduling: each P-core has private 4-pipe 4.5 GHz NEON units,
      * while the SME2 matrix engine is shared across the P-core cluster.
@@ -1040,9 +1151,10 @@ void i32_sme2_commit_supertile(sme2_i32_supertile_ws_t *ws,
                                int any_dirty,
                                uint16_t active_bin[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS],
                                lut_i32_row_t *state,
-                               const uint8_t zt_v_lut[64]) {
+                               const uint8_t zt_v_lut[64],
+                               int v_sme2_layout) {
     if (any_dirty) {
-        sme2_i32_flush_supertile_dispatch(ws, nq, zt_v_lut);
+        sme2_i32_flush_supertile_dispatch(ws, nq, zt_v_lut, v_sme2_layout);
     }
     for (int b = 0; b < 4; ++b) {
         const int ne = ws->nevts[b];
@@ -1112,6 +1224,7 @@ static void i32_sme2_pages_nq(const lut_k_page64_t *k_pool,
         vld1q_u8_x4(g_exp2_mxfp4_lut + 64)
     };
     const uint8x16_t vzero8 = vdupq_n_u8(0);
+    const int v_sme2 = (pq[0].v_sme2_layout != 0);
     uint8_t zt_v_lut[64] __attribute__((aligned(64)));
     uint8_t zt_k_lut[64] __attribute__((aligned(64)));
     sme2_init_zt_v_lut(zt_v_lut);
@@ -1207,7 +1320,7 @@ static void i32_sme2_pages_nq(const lut_k_page64_t *k_pool,
                                      (ws->nextra[2] + nq > (LUT_KV_SME2_I32_MAX_BINS - LUT_KV_SME2_I32_PRIM_BINS)) ||
                                      (ws->nextra[3] + nq > (LUT_KV_SME2_I32_MAX_BINS - LUT_KV_SME2_I32_PRIM_BINS)), 0)) {
                     if (any_dirty || any_evts) {
-                        i32_sme2_commit_supertile(ws, nq, any_dirty, active_bin, state, zt_v_lut);
+                        i32_sme2_commit_supertile(ws, nq, any_dirty, active_bin, state, zt_v_lut, v_sme2);
                     } else {
                         i32_sme2_reset_supertile_state(ws, nq, active_bin);
                     }
@@ -1346,7 +1459,7 @@ static void i32_sme2_pages_nq(const lut_k_page64_t *k_pool,
             pages_queued++;
             if (pages_queued == max_sp) {
                 if (any_dirty || any_evts) {
-                    i32_sme2_commit_supertile(ws, nq, any_dirty, active_bin, state, zt_v_lut);
+                    i32_sme2_commit_supertile(ws, nq, any_dirty, active_bin, state, zt_v_lut, v_sme2);
                 }
                 pages_queued = 0;
                 any_dirty    = 0;
@@ -1356,7 +1469,7 @@ static void i32_sme2_pages_nq(const lut_k_page64_t *k_pool,
     }
 
     if (any_dirty || any_evts) {
-        i32_sme2_commit_supertile(ws, nq, any_dirty, active_bin, state, zt_v_lut);
+        i32_sme2_commit_supertile(ws, nq, any_dirty, active_bin, state, zt_v_lut, v_sme2);
     }
 
     for (int q = 0; q < nq; ++q) {
@@ -1729,7 +1842,7 @@ static void i32_dispatch_4q_pages(const lut_k_page64_t *k_pool,
 #if LUT_KV_SME2_BUILD
         {
             int sme_lease = 0;
-            if (i32_try_acquire_sme2(4, end - start, INT32_MIN, &sme_lease)) {
+            if (i32_try_acquire_sme2(4, end - start, INT32_MIN, pq[0].v_sme2_layout != 0, &sme_lease)) {
                 i32_sme2_pages_nq(k_pool, v_pool, table, pq, 4, start, end, INT32_MIN, state);
                 i32_release_sme2(sme_lease);
                 return;
@@ -1792,7 +1905,7 @@ static int decode_i32_allint_cache(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
     while (full_pages > 0 && q_base < n_q) {
         int tile_nq = (n_q - q_base < LUT_KV_SME2_Q_TILE) ? (n_q - q_base) : LUT_KV_SME2_Q_TILE;
         int sme_lease = 0;
-        if (!i32_try_acquire_sme2(tile_nq, full_pages, INT32_MIN, &sme_lease)) break;
+        if (!i32_try_acquire_sme2(tile_nq, full_pages, INT32_MIN, cache->v_sme2_layout != 0, &sme_lease)) break;
         prepared_q_t pq[LUT_KV_SME2_Q_TILE];
         static LUT_KV_SME2_TLS lut_i32_row_t state[LUT_KV_SME2_Q_TILE];
         for (int q = 0; q < tile_nq; ++q) {
@@ -1906,7 +2019,7 @@ static void i32_paged_range_tiles(const lut_k_page64_t *k_pool,
     while (qb < n_q) {
         int tile_nq = (n_q - qb < LUT_KV_SME2_Q_TILE) ? (n_q - qb) : LUT_KV_SME2_Q_TILE;
         int sme_lease = 0;
-        if (!i32_try_acquire_sme2(tile_nq, full_end - first_full, tau_idx28, &sme_lease)) break;
+        if (!i32_try_acquire_sme2(tile_nq, full_end - first_full, tau_idx28, pq_arr[qb].v_sme2_layout != 0, &sme_lease)) break;
         static LUT_KV_SME2_TLS lut_i32_row_t state[LUT_KV_SME2_Q_TILE];
         for (int q = 0; q < tile_nq; ++q) {
             i32_row_init(&state[q]);
