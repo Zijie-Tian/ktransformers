@@ -372,10 +372,10 @@ class LUT_KV_TP {
         use_sme2_v_layout = (env_v_sme2[0] != '0');
       } else {
         /* Enable Phase 3 zero-UZP V layout automatically whenever SME2 executes the
-         * majority of KV shards (`local_threads <= 1` or full-tile `gqa_ratio >= 12`);
-         * keep canonical V layout when 5 out of 6 P-cores run 128-bit NEON (`gqa_ratio < 12`
-         * at `local_threads > 1`) so NEON co-workers pay zero extra `vzip` ops. */
-        use_sme2_v_layout = (local_threads <= 1 || gqa_ratio >= 12);
+         * majority of KV shards (`local_threads <= 2`, or `gqa_ratio >= 12` within a single
+         * 6-P-core cluster); keep canonical V layout when >= 10 out of 12 P-cores run 128-bit
+         * NEON (`local_threads > 6`) so NEON co-workers pay zero extra `vzip` ops. */
+        use_sme2_v_layout = (local_threads <= 2 || (gqa_ratio >= 12 && local_threads <= 6));
       }
     } else {
       use_sme2_v_layout = false;

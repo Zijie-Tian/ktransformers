@@ -26,10 +26,11 @@ enum {
 };
 
 typedef struct {
-    int32_t dot[LUT_KV_I32_PV_BINS][32] __attribute__((aligned(64)));
-    int     key[LUT_KV_I32_PV_BINS];
-    int64_t combined[32];
-    int     exponent;
+    int32_t  dot[LUT_KV_I32_PV_BINS][32] __attribute__((aligned(64)));
+    int      key[LUT_KV_I32_PV_BINS];
+    int64_t  combined[32];
+    int      exponent;
+    uint32_t active_mask;
 } lut_i32_panel_t;
 
 typedef struct {
@@ -67,6 +68,12 @@ static inline double i32_fast_pow2i_f64(int e) {
     return ldexp(1.0, e);
 }
 
+#if defined(__cplusplus)
+#define LUT_KV_I32_TLS thread_local
+#else
+#define LUT_KV_I32_TLS _Thread_local
+#endif
+
 static inline void i32_row_init(lut_i32_row_t *s) {
     s->peak     = INT16_MIN;
     s->exponent = INT_MIN;
@@ -75,7 +82,8 @@ static inline void i32_row_init(lut_i32_row_t *s) {
     for (int b = 0; b < 4; ++b) {
         lut_i32_panel_t *p = &s->panel[b];
         for (int i = 0; i < LUT_KV_I32_PV_BINS; ++i) p->key[i] = INT_MIN;
-        p->exponent = INT_MIN;
+        p->exponent    = INT_MIN;
+        p->active_mask = 0u;
     }
 }
 
@@ -115,7 +123,8 @@ static inline int32_t *i32_get_bin(lut_i32_row_t *s, int b, int e_tb) {
     int key  = s->peak + 28 * (e_tb - 2);
     if (__builtin_expect(panel->key[slot] != key, 0)) {
         if (panel->key[slot] != INT_MIN) i32_merge_bin(panel, slot);
-        panel->key[slot] = key;
+        panel->key[slot]    = key;
+        panel->active_mask |= (1u << slot);
         memset(panel->dot[slot], 0, sizeof(panel->dot[slot]));
     }
     return panel->dot[slot];
@@ -142,12 +151,14 @@ static inline void i32_add_mass(lut_i32_row_t *s, int sum, int e_p) {
 static void i32_flush_row_bins(lut_i32_row_t *s) {
     for (int b = 0; b < 4; ++b) {
         lut_i32_panel_t *p = &s->panel[b];
-        for (int i = 0; i < LUT_KV_I32_PV_BINS; ++i) {
-            if (p->key[i] != INT_MIN) {
-                i32_merge_bin(p, i);
-                p->key[i] = INT_MIN;
-            }
+        uint32_t m = p->active_mask;
+        while (m) {
+            int i = __builtin_ctz(m);
+            m &= (m - 1u);
+            i32_merge_bin(p, i);
+            p->key[i] = INT_MIN;
         }
+        p->active_mask = 0u;
     }
 }
 
@@ -180,8 +191,10 @@ static void i32_merge_into_fp_partial(lut_i32_row_t *s, lut_kv_partial_t *dst) {
         float *out_b = cur.acc + 32 * b;
         if (p->exponent == INT_MIN) {
             memset(out_b, 0, 32 * sizeof(float));
-            for (int i = 0; i < LUT_KV_I32_PV_BINS; ++i) {
-                if (p->key[i] == INT_MIN) continue;
+            uint32_t m = p->active_mask;
+            while (m) {
+                int i = __builtin_ctz(m);
+                m &= (m - 1u);
                 int key = p->key[i];
                 int exp = floor_div28_i32(key);
                 double ph = (double)k_lut_i32_phase_q30[key - 28 * exp];
@@ -192,13 +205,16 @@ static void i32_merge_into_fp_partial(lut_i32_row_t *s, lut_kv_partial_t *dst) {
                 }
                 p->key[i] = INT_MIN;
             }
+            p->active_mask = 0u;
         } else {
-            for (int i = 0; i < LUT_KV_I32_PV_BINS; ++i) {
-                if (p->key[i] != INT_MIN) {
-                    i32_merge_bin(p, i);
-                    p->key[i] = INT_MIN;
-                }
+            uint32_t m = p->active_mask;
+            while (m) {
+                int i = __builtin_ctz(m);
+                m &= (m - 1u);
+                i32_merge_bin(p, i);
+                p->key[i] = INT_MIN;
             }
+            p->active_mask = 0u;
             double gain = inv_phase * i32_fast_pow2i_f64(p->exponent - s->exponent + 8);
             for (int j = 0; j < 32; ++j) {
                 out_b[j] = (float)((double)p->combined[j] * gain);
@@ -460,7 +476,8 @@ static inline LUT_KV_TARGET_NEON int32_t *i32_get_bin_neon(lut_i32_row_t *s, int
     int key  = s->peak + 28 * (e_tb - 2);
     if (__builtin_expect(panel->key[slot] != key, 0)) {
         if (panel->key[slot] != INT_MIN) i32_merge_bin_neon(panel, slot);
-        panel->key[slot] = key;
+        panel->key[slot]    = key;
+        panel->active_mask |= (1u << slot);
         const int32x4_t vz = vdupq_n_s32(0);
         for (int c = 0; c < 32; c += 4) vst1q_s32(panel->dot[slot] + c, vz);
     }
@@ -833,6 +850,28 @@ static void i32_neon_pages_nq(const lut_k_page64_t *k_pool,
 #if LUT_KV_SME2_BUILD
 static volatile int g_i32_sme2_auto_leases = 0;
 
+static inline void i32_sme2_get_pcore_topology(int *pcores_out, int *clusters_out) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    static int cached_pack = 0;
+    int pack = __atomic_load_n(&cached_pack, __ATOMIC_RELAXED);
+    if (__builtin_expect(pack == 0, 0)) {
+        int pc = apple_sysctl_flag("hw.perflevel0.physicalcpu");
+        int cl = apple_sysctl_flag("hw.perflevel0.cpusperl2");
+        if (pc <= 0) pc = 6;
+        if (cl <= 0) cl = 6;
+        int nc = (pc + cl - 1) / cl;
+        if (nc < 1) nc = 1;
+        pack = (pc << 8) | (nc & 0xFF);
+        __atomic_store_n(&cached_pack, pack, __ATOMIC_RELAXED);
+    }
+    *pcores_out   = (pack >> 8);
+    *clusters_out = (pack & 0xFF);
+#else
+    *pcores_out   = 6;
+    *clusters_out = 1;
+#endif
+}
+
 static inline int i32_try_acquire_sme2(int nq, int n_pages, int32_t tau_idx28, int v_sme2, int *leased_out) {
     *leased_out = 0;
     if (nq < 2 || n_pages < 1 || !lut_kv_has_sme2()) return 0;
@@ -840,17 +879,22 @@ static inline int i32_try_acquire_sme2(int nq, int n_pages, int32_t tau_idx28, i
     if (__builtin_expect(mode != LUT_KV_BACKEND_AUTO, 0)) {
         return (mode == LUT_KV_BACKEND_SME2) ? 1 : 0;
     }
-    if (n_pages < 8) return 0;
+    const int min_pages = v_sme2 ? ((nq <= 4) ? 48 : 8) : 128;
+    if (n_pages < min_pages) return 0;
     const int has_tau = (tau_idx28 > INT32_MIN);
     const int min_nq  = (has_tau || v_sme2) ? 3 : 5;
     if (nq < min_nq) return 0;
 
-    /* Apple M4 Max cluster co-scheduling: each P-core has private 4-pipe 4.5 GHz NEON units,
-     * while the SME2 matrix engine is shared across the P-core cluster.
-     *   - Full 12..16Q Exact tiles (`>= 75%` ZA utilization) scale across all cluster threads.
-     *   - Partial 3..11Q tiles and BLASST lease the shared SME2 engine to 1 active worker while
-     *     sibling P-cores execute concurrently on their private NEON pipes with zero contention. */
-    const int max_leases = (!has_tau && nq >= 12) ? 6 : 1;
+    /* Apple Silicon P-core cluster co-scheduling: each P-core has private 4-pipe 4.5 GHz NEON
+     * units, while each P-core L2 cluster shares 1 physical SME2 matrix unit (e.g. M4 Max:
+     * 12 P-cores = 2 clusters x 6 P-cores = 2 SME2 engines).
+     * Lease 1 active SME2 worker per cluster (`n_clusters`) so both SME2 engines run at 100%
+     * uncontended throughput while all remaining P-cores execute concurrently on their private
+     * 4.5 GHz NEON pipes with zero cluster arbitration stalls. */
+    int n_pcores = 6, n_clusters = 1;
+    i32_sme2_get_pcore_topology(&n_pcores, &n_clusters);
+    (void)n_pcores;
+    const int max_leases = n_clusters;
     int cur = __atomic_load_n(&g_i32_sme2_auto_leases, __ATOMIC_RELAXED);
     while (cur < max_leases) {
         if (__atomic_compare_exchange_n(&g_i32_sme2_auto_leases, &cur, cur + 1,
@@ -895,7 +939,8 @@ static inline void i32_sme2_add_mass(i32_sme2_row_hdr_t *h, int sum, int e_p) {
 static inline LUT_KV_TARGET_NEON void i32_sme2_ensure_bin_key(lut_i32_panel_t *panel, int slot, int key) {
     if (__builtin_expect(panel->key[slot] != key, 0)) {
         if (panel->key[slot] != INT_MIN) i32_merge_bin_neon(panel, slot);
-        panel->key[slot] = key;
+        panel->key[slot]    = key;
+        panel->active_mask |= (1u << slot);
         const int32x4_t vz = vdupq_n_s32(0);
         for (int c = 0; c < 32; c += 4) vst1q_s32(panel->dot[slot] + c, vz);
     }
@@ -1101,7 +1146,7 @@ static LUT_KV_SME2_TLS sme2_i32_supertile_ws_t g_i32_sme2_tls_ws __attribute__((
 
 static inline LUT_KV_TARGET_NEON
 void i32_sme2_init_supertile_state(sme2_i32_supertile_ws_t *ws,
-                                   int nq,
+                                   int *prim_inited,
                                    uint16_t active_bin[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS]) {
     for (int b = 0; b < 4; ++b) {
         for (int w = 0; w < LUT_KV_SME2_I32_BMASK_W; ++w) ws->dirty_bmask[b][w] = 0ULL;
@@ -1110,16 +1155,17 @@ void i32_sme2_init_supertile_state(sme2_i32_supertile_ws_t *ws,
         ws->nextra[b] = 0;
     }
     ws->wg_used = 0;
-    for (int q = 0; q < nq; ++q) {
-        for (int b = 0; b < 4; ++b) {
-            for (int sl = 0; sl < LUT_KV_I32_PV_BINS; ++sl) {
-                /* `sl * 16 + q`: contiguous 128B bins across all 16 queries for octave `sl`
-                 * (eliminates 4 KiB / 16 KiB power-of-2 L1D set-associative conflict aliasing!). */
-                uint16_t bid = (uint16_t)(sl * LUT_KV_SME2_Q_TILE + q);
-                active_bin[q][b][sl]  = bid;
-                ws->bin_owner[b][bid] = (uint16_t)((q << 5) | sl);
+    if (__builtin_expect(!*prim_inited, 0)) {
+        for (int q = 0; q < LUT_KV_SME2_Q_TILE; ++q) {
+            for (int b = 0; b < 4; ++b) {
+                for (int sl = 0; sl < LUT_KV_I32_PV_BINS; ++sl) {
+                    uint16_t bid = (uint16_t)(sl * LUT_KV_SME2_Q_TILE + q);
+                    active_bin[q][b][sl]  = bid;
+                    ws->bin_owner[b][bid] = (uint16_t)((q << 5) | sl);
+                }
             }
         }
+        *prim_inited = 1;
     }
 }
 
@@ -1237,7 +1283,8 @@ static void i32_sme2_pages_nq(const lut_k_page64_t *k_pool,
 
     i32_sme2_row_hdr_t hdr[LUT_KV_SME2_Q_TILE];
     int cur_key[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS];
-    uint16_t active_bin[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS];
+    static LUT_KV_SME2_TLS uint16_t active_bin[LUT_KV_SME2_Q_TILE][4][LUT_KV_I32_PV_BINS];
+    static LUT_KV_SME2_TLS int prim_inited = 0;
     for (int q = 0; q < nq; ++q) {
         hdr[q].peak     = state[q].peak;
         hdr[q].exponent = state[q].exponent;
@@ -1256,7 +1303,7 @@ static void i32_sme2_pages_nq(const lut_k_page64_t *k_pool,
     const int w_stride       = (nq <= 4) ? 16 : ((nq <= 8) ? 32 : 64);
     const uint32_t job_bytes = (uint32_t)(8 * w_stride);
     const int max_sp         = (nq <= 8) ? 128 : 64;
-    i32_sme2_init_supertile_state(ws, nq, active_bin);
+    i32_sme2_init_supertile_state(ws, &prim_inited, active_bin);
     int pages_queued = 0;
     int any_dirty    = 0;
     int any_evts     = 0;
@@ -1875,7 +1922,7 @@ int lut_kv_attention_i32_4q_range(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
         return -1;
     }
     init_static_tables();
-    lut_i32_row_t state[4];
+    static LUT_KV_I32_TLS lut_i32_row_t state[4];
     for (int q = 0; q < 4; ++q) {
         if (pq[q].qk_i32_shift <= 0 || pq[q].qk_i32_shift > 24) return -1;
         i32_row_init(&state[q]);
@@ -1937,7 +1984,7 @@ static int decode_i32_allint_cache(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
 #endif
     for (; q_base + 4 <= n_q; q_base += 4) {
         prepared_q_t pq[4];
-        lut_i32_row_t state[4];
+        static LUT_KV_I32_TLS lut_i32_row_t state[4];
         for (int q = 0; q < 4; ++q) {
             if (prepare_query_lut(cache, q_in + (size_t)(q_base + q) * LUT_KV_D_HEAD, scale, &pq[q])) {
                 return -1;
@@ -1963,7 +2010,7 @@ static int decode_i32_allint_cache(const lut_kv_cache_t * LUT_KV_RESTRICT cache,
     int rem = n_q - q_base;
     if (rem > 0) {
         prepared_q_t pq[3];
-        lut_i32_row_t state[3];
+        static LUT_KV_I32_TLS lut_i32_row_t state[3];
         for (int q = 0; q < rem; ++q) {
             if (prepare_query_lut(cache, q_in + (size_t)(q_base + q) * LUT_KV_D_HEAD, scale, &pq[q])) {
                 return -1;
@@ -2036,8 +2083,65 @@ static void i32_paged_range_tiles(const lut_k_page64_t *k_pool,
         qb += tile_nq;
     }
 #endif
+    if (n_q - qb >= 8) {
+        /* Multi-4Q L1D-blocked sweep (`16` pages = `110 KiB < 128 KiB` L1D): keeps K & V pages
+         * hot in L1D across all sibling 4Q groups (`e.g. GQA = 16`), cutting DRAM reads by 4x. */
+        int n_groups4 = (n_q - qb) >> 2;
+        if (n_groups4 > 16) n_groups4 = 16;
+        static LUT_KV_I32_TLS lut_i32_row_t state_grp[16][4];
+        for (int g = 0; g < n_groups4; ++g) {
+            for (int q = 0; q < 4; ++q) {
+                i32_row_init(&state_grp[g][q]);
+                if (tau_idx28 > INT32_MIN && parts[qb + 4 * g + q].row_max > -INFINITY) {
+                    (void)i32_update_row(&state_grp[g][q],
+                                         float_idx28_to_i16_sat(parts[qb + 4 * g + q].row_max * 28.0f));
+                }
+            }
+        }
+        for (int p0 = first_full; p0 < full_end; p0 += 16) {
+            int p1 = (full_end - p0 < 16) ? full_end : (p0 + 16);
+            for (int g = 0; g < n_groups4; ++g) {
+                const prepared_q_t *pq_g = pq_arr + qb + 4 * g;
+                if (tau_idx28 == INT32_MIN) {
+#if LUT_KV_AVX512_BUILD
+                    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
+                        if (page_table) i32_avx512_pages_paged(k_pool, v_pool, page_table, pq_g, p0, p1, state_grp[g]);
+                        else            i32_avx512_pages_contig(k_pool, v_pool, pq_g, p0, p1, state_grp[g]);
+                    } else {
+                        i32_scalar_pages_nq(k_pool, v_pool, page_table, pq_g, 4, p0, p1, state_grp[g]);
+                    }
+#elif LUT_KV_NEON_BUILD
+                    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_neon_dotprod()) {
+                        if (page_table) i32_neon_pages_paged(k_pool, v_pool, page_table, pq_g, p0, p1, state_grp[g]);
+                        else            i32_neon_pages_contig(k_pool, v_pool, pq_g, p0, p1, state_grp[g]);
+                    } else {
+                        i32_scalar_pages_nq(k_pool, v_pool, page_table, pq_g, 4, p0, p1, state_grp[g]);
+                    }
+#else
+                    i32_scalar_pages_nq(k_pool, v_pool, page_table, pq_g, 4, p0, p1, state_grp[g]);
+#endif
+                } else {
+#if LUT_KV_AVX512_BUILD
+                    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
+                        i32_avx512_pages_nq(k_pool, v_pool, page_table, pq_g, 4, p0, p1, tau_idx28, state_grp[g]);
+                    }
+#elif LUT_KV_NEON_BUILD
+                    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_neon_dotprod()) {
+                        i32_neon_pages_nq(k_pool, v_pool, page_table, pq_g, 4, p0, p1, tau_idx28, state_grp[g]);
+                    }
+#endif
+                }
+            }
+        }
+        for (int g = 0; g < n_groups4; ++g) {
+            for (int q = 0; q < 4; ++q) {
+                i32_merge_into_fp_partial(&state_grp[g][q], &parts[qb + 4 * g + q]);
+            }
+        }
+        qb += 4 * n_groups4;
+    }
     for (; qb + 4 <= n_q; qb += 4) {
-        lut_i32_row_t state[4];
+        static LUT_KV_I32_TLS lut_i32_row_t state[4];
         for (int q = 0; q < 4; ++q) i32_row_init(&state[q]);
         if (tau_idx28 == INT32_MIN) {
             i32_dispatch_4q_pages(k_pool, v_pool, page_table, pq_arr + qb, first_full, full_end, state);
@@ -2072,7 +2176,7 @@ static void i32_paged_range_tiles(const lut_k_page64_t *k_pool,
     {
         int rem = n_q - qb;
         if (rem > 0 && get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
-            lut_i32_row_t state[3];
+            static LUT_KV_I32_TLS lut_i32_row_t state[3];
             for (int q = 0; q < rem; ++q) {
                 i32_row_init(&state[q]);
                 if (tau_idx28 > INT32_MIN && parts[qb + q].row_max > -INFINITY) {
@@ -2090,7 +2194,7 @@ static void i32_paged_range_tiles(const lut_k_page64_t *k_pool,
     {
         int rem = n_q - qb;
         if (rem > 0 && get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_neon_dotprod()) {
-            lut_i32_row_t state[3];
+            static LUT_KV_I32_TLS lut_i32_row_t state[3];
             for (int q = 0; q < rem; ++q) {
                 i32_row_init(&state[q]);
                 if (tau_idx28 > INT32_MIN && parts[qb + q].row_max > -INFINITY) {
