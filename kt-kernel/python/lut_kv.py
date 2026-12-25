@@ -5,7 +5,8 @@
 High-level Python wrapper for KTransformers' multi-core SIMD quantized
 KV-Cache Attention operator (`kt_kernel_ext.lut_kv`):
   - Analytical NF1-IP (1-bit, 1.500 bpw K -> 2.875 bpw KV) & NF2-IP (2-bit, 2.500 bpw K -> 3.375 bpw KV)
-    Post-RoPE Keys (`mu_k` centering + signed FWHT-128 + FP16 inner-product optimal scale, zero search & zero refit)
+    Post-RoPE Keys (runtime prefill `(mu_k, sigma_k)` per-channel centering + pre-whitening + signed FWHT-128
+    + FP16 inner-product optimal scale, zero search & zero refit)
   - 512B (NF1) / 1024B (NF2) `INT8` LUT + 8-bit Adder -> `INT16` `idx28` -> Integer V `UE8M0` Fusion -> 128B LUT -> `MXFP4`
   - Unrotated zero-search OCP MXFP4 Values (4.250 bpw)
   - Standard BLASST dynamic block sparsity + NUMA-local 128-token Paged KV Pool (aligned with KT Q4_0)
@@ -360,7 +361,8 @@ class KTLutKVCache(Cache):
         threadpool_count: Optional[int] = None,
         numa_nodes: Optional[Sequence[int]] = None,
         calib_path: Optional[Union[str, os.PathLike, Dict[str, Any]]] = None,
-        auto_calibrate_on_prefill: bool = False,
+        auto_calibrate_on_prefill: Optional[bool] = None,
+        calib_skip_tokens: int = 4,
         use_async: bool = False,
         shuffle_page_pool: bool = False,
         record_timing: bool = False,
@@ -384,7 +386,12 @@ class KTLutKVCache(Cache):
         self.max_pages = max(1, (self.max_seq_len + self.page_size - 1) // self.page_size + 1)
         self.blasst_a = float(blasst_a)
         self.enable_split_kv = int(enable_split_kv)
-        self.auto_calibrate_on_prefill = bool(auto_calibrate_on_prefill)
+        self.auto_calibrate_on_prefill = (
+            (calib_path is None) if auto_calibrate_on_prefill is None else bool(auto_calibrate_on_prefill)
+        )
+        self.calib_skip_tokens = int(calib_skip_tokens)
+        if self.calib_skip_tokens < 0:
+            raise ValueError(f"calib_skip_tokens must be non-negative, got {self.calib_skip_tokens}")
         self.use_async = bool(use_async)
         self.record_timing = bool(record_timing)
         self.timing = KTLutKVTimingStats()
@@ -420,6 +427,7 @@ class KTLutKVCache(Cache):
 
         self._layer_kv_lens: List[int] = [0] * self.layer_num
         self._layer_calibrated: List[bool] = [False] * self.layer_num
+        self._layer_calib_is_runtime: List[bool] = [False] * self.layer_num
         self._pending_step: Dict[int, Tuple[int, int]] = {}
         self.max_tokens_seen: int = 0
 
@@ -453,21 +461,22 @@ class KTLutKVCache(Cache):
     # Calibration management
     # ------------------------------------------------------------------
     def load_calibration(self, calib_source: Any) -> None:
-        """Load offline `lutattn_nf2_v1` (`mu_k`-only) calibration into all layers/heads."""
+        """Load offline `lutattn_nf2_v1`/`v2` (`mu_k` + optional `sigma_k`) calibration into all layers/heads."""
         if isinstance(calib_source, (str, os.PathLike)):
             payload = torch.load(os.fspath(calib_source), map_location="cpu", weights_only=False)
         elif hasattr(calib_source, "mu_k"):
             payload = {
                 "format": "lutattn_nf2_v1",
                 "mu_k": calib_source.mu_k,
+                "sigma_k": getattr(calib_source, "sigma_k", None),
                 "had_sign_seed_base": getattr(calib_source, "had_sign_seed_base", 314159),
             }
         else:
             payload = calib_source
 
         fmt = payload.get("format", "lutattn_nf2_v1")
-        if fmt not in ("lutattn_nf2_v1", "lutattn_nf1_v1"):
-            raise ValueError(f"Expected lutattn_nf2_v1/lutattn_nf1_v1 calibration payload, got format={fmt!r}")
+        if fmt not in ("lutattn_nf2_v1", "lutattn_nf1_v1", "lutattn_nf2_v2", "lutattn_nf1_v2"):
+            raise ValueError(f"Expected lutattn_nf2_v1/v2 or lutattn_nf1_v1/v2 calibration payload, got format={fmt!r}")
         seed_base = int(payload.get("had_sign_seed_base", 314159))
         if seed_base != 314159:
             raise ValueError(f"KTLutKVCache requires had_sign_seed_base == 314159, got {seed_base}")
@@ -479,32 +488,55 @@ class KTLutKVCache(Cache):
                 f"got {tuple(mu_k.shape)}"
             )
 
+        sigma_raw = payload.get("sigma_k", None)
+        sigma_k: Optional[torch.Tensor] = None
+        if sigma_raw is not None:
+            sigma_k = sigma_raw.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if (
+                tuple(sigma_k.shape) != (self.layer_num, self.kv_head_num, 128)
+                or not torch.isfinite(sigma_k).all()
+                or bool((sigma_k < 0.0).any().item())
+            ):
+                raise ValueError(
+                    f"Calibration sigma_k must be finite non-negative ({self.layer_num}, {self.kv_head_num}, 128), "
+                    f"got {tuple(sigma_k.shape)}"
+                )
+
         for layer_idx in range(self.layer_num):
             for hk in range(self.kv_head_num):
+                sigma_ptr = int(sigma_k[layer_idx, hk].data_ptr()) if sigma_k is not None else 0
                 self.op.set_calib(
                     layer_idx,
                     hk,
                     int(mu_k[layer_idx, hk].data_ptr()),
+                    sigma_ptr,
                 )
             self._layer_calibrated[layer_idx] = True
+            self._layer_calib_is_runtime[layer_idx] = False
 
     def calibrate_layer(
         self,
         layer_idx: int,
         k_tokens: torch.Tensor,
-        calib_skip_tokens: int = 4,
+        calib_skip_tokens: Optional[int] = None,
+        *,
+        calibrate_k_frac: bool = True,
+        _is_runtime: bool = False,
     ) -> None:
-        """Calibrate a single layer online (`mu_k`-only) from `[n_k, kv_head_num, 128]` post-RoPE K."""
+        """Calibrate a single layer online (`mu_k`, `sigma_k`) from `[n_k, kv_head_num, 128]` post-RoPE K."""
         k_cpu = k_tokens.detach().to(device="cpu").contiguous()
         kt_dt = _torch_dtype_to_lut_kv(k_cpu.dtype)
+        skip = self.calib_skip_tokens if calib_skip_tokens is None else int(calib_skip_tokens)
         self.op.calibrate_layer(
             layer_idx,
             int(k_cpu.data_ptr()),
             int(k_cpu.shape[0]),
             kt_dt,
-            int(calib_skip_tokens),
+            skip,
+            bool(calibrate_k_frac),
         )
         self._layer_calibrated[layer_idx] = True
+        self._layer_calib_is_runtime[layer_idx] = bool(_is_runtime)
 
     # ------------------------------------------------------------------
     # HuggingFace `Cache` protocol
@@ -548,6 +580,11 @@ class KTLutKVCache(Cache):
     def reset(self) -> None:
         self.page_manager.reset()
         self.op.reset_all()
+        for layer_idx in range(self.layer_num):
+            if self._layer_calib_is_runtime[layer_idx]:
+                self.op.clear_calib_layer(layer_idx)
+                self._layer_calibrated[layer_idx] = False
+                self._layer_calib_is_runtime[layer_idx] = False
         self._layer_kv_lens = [0] * self.layer_num
         self._pending_step.clear()
         self.max_tokens_seen = 0
@@ -998,7 +1035,15 @@ class KTLutKVCache(Cache):
                 k_cpu, v_cpu = k_t, v_t
 
             if self.auto_calibrate_on_prefill and not self._layer_calibrated[layer_idx] and q_len >= 16:
-                self.calibrate_layer(layer_idx, k_cpu)
+                # Defer NF2 fixed-scale k_frac selection to the immediately following
+                # `_run_append_kv(..., kv_len_before=0)` so K is packed only once per prefill.
+                self.calibrate_layer(
+                    layer_idx,
+                    k_cpu,
+                    self.calib_skip_tokens,
+                    calibrate_k_frac=False,
+                    _is_runtime=True,
+                )
 
             self._run_append_kv(layer_idx, k_cpu, v_cpu, kv_len_before=0)
             if self.record_timing:

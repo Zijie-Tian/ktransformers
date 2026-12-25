@@ -222,11 +222,17 @@ static void pack_k_page64_slots_lutattn_neon(const float *restrict k_rows,
                                              int count,
                                              int zero_dst,
                                              const float *restrict mu_k,
+                                             const float *restrict inv_sigma_k,
                                              lut_k_page64_t *restrict dst) {
     if (zero_dst) memset(dst, 0, sizeof(*dst));
     if (count <= 0) return;
     float sign[LUT_KV_D_HEAD] __attribute__((aligned(64)));
     lut_kv_hadamard_sign128(sign);
+    if (inv_sigma_k) {
+        for (int i = 0; i < LUT_KV_D_HEAD; i += 4) {
+            vst1q_f32(sign + i, vmulq_f32(vld1q_f32(sign + i), vld1q_f32(inv_sigma_k + i)));
+        }
+    }
 
     for (int idx = 0; idx < count; ++idx) {
         const int t = start_tok + idx;
@@ -253,11 +259,17 @@ static void pack_k_nf1_page64_slots_lutattn_neon(const float *restrict k_rows,
                                                  int count,
                                                  int zero_dst,
                                                  const float *restrict mu_k,
+                                                 const float *restrict inv_sigma_k,
                                                  lut_k_nf1_page64_t *restrict dst) {
     if (zero_dst) memset(dst, 0, sizeof(*dst));
     if (count <= 0) return;
     float sign[LUT_KV_D_HEAD] __attribute__((aligned(64)));
     lut_kv_hadamard_sign128(sign);
+    if (inv_sigma_k) {
+        for (int i = 0; i < LUT_KV_D_HEAD; i += 4) {
+            vst1q_f32(sign + i, vmulq_f32(vld1q_f32(sign + i), vld1q_f32(inv_sigma_k + i)));
+        }
+    }
 
     for (int idx = 0; idx < count; ++idx) {
         const int t = start_tok + idx;

@@ -108,25 +108,33 @@ class TP_LUT_KV {
     return (double)active_kv_bytes(kv_len) * 8.0 / total_elems;
   }
 
-  void set_calib(int layer_idx, int kv_head_idx, const float* mu_k) {
+  void set_calib(int layer_idx, int kv_head_idx, const float* mu_k, const float* sigma_k = nullptr) {
     validate_layer(layer_idx);
     if (kv_head_idx < 0 || kv_head_idx >= config.kv_head_num) {
       throw std::out_of_range("TP_LUT_KV::set_calib: kv_head_idx out of range");
     }
     for (int i = 0; i < tp_count; ++i) {
       if (tps[(size_t)i]->owns_kv_head(kv_head_idx)) {
-        tps[(size_t)i]->set_calib(layer_idx, kv_head_idx, mu_k);
+        tps[(size_t)i]->set_calib(layer_idx, kv_head_idx, mu_k, sigma_k);
         return;
       }
     }
   }
 
-  void set_calib_binding(int layer_idx, int kv_head_idx, intptr_t mu_k_ptr) {
-    set_calib(layer_idx, kv_head_idx, reinterpret_cast<const float*>(mu_k_ptr));
+  void set_calib_binding(int layer_idx, int kv_head_idx, intptr_t mu_k_ptr, intptr_t sigma_k_ptr = 0) {
+    set_calib(layer_idx, kv_head_idx, reinterpret_cast<const float*>(mu_k_ptr),
+              reinterpret_cast<const float*>(sigma_k_ptr));
+  }
+
+  void clear_calib_layer(int layer_idx) {
+    validate_layer(layer_idx);
+    for (int i = 0; i < tp_count; ++i) {
+      tps[(size_t)i]->clear_calib_layer(layer_idx);
+    }
   }
 
   void calibrate_layer(int layer_idx, const void* k_calib, int n_tokens, LUTKVDtype dtype,
-                       int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP) {
+                       int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP, bool calibrate_k_frac = true) {
     validate_layer(layer_idx);
     if (k_calib == nullptr || n_tokens <= 0) {
       throw std::invalid_argument("TP_LUT_KV::calibrate_layer: k_calib must be non-null and n_tokens > 0");
@@ -134,14 +142,15 @@ class TP_LUT_KV {
     if (calib_skip_tokens < 0) {
       throw std::invalid_argument("TP_LUT_KV::calibrate_layer: calib_skip_tokens must be >= 0");
     }
-    dispatch_tp_shards([this, layer_idx, k_calib, n_tokens, dtype, calib_skip_tokens](int tp_idx) {
-      tps[(size_t)tp_idx]->calibrate_layer(layer_idx, k_calib, n_tokens, dtype, calib_skip_tokens);
+    dispatch_tp_shards([this, layer_idx, k_calib, n_tokens, dtype, calib_skip_tokens, calibrate_k_frac](int tp_idx) {
+      tps[(size_t)tp_idx]->calibrate_layer(layer_idx, k_calib, n_tokens, dtype, calib_skip_tokens, calibrate_k_frac);
     });
   }
 
   void calibrate_layer_binding(int layer_idx, intptr_t k_calib_ptr, int n_tokens, LUTKVDtype dtype = LUTKVDtype::FP32,
-                               int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP) {
-    calibrate_layer(layer_idx, reinterpret_cast<const void*>(k_calib_ptr), n_tokens, dtype, calib_skip_tokens);
+                               int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP, bool calibrate_k_frac = true) {
+    calibrate_layer(layer_idx, reinterpret_cast<const void*>(k_calib_ptr), n_tokens, dtype, calib_skip_tokens,
+                    calibrate_k_frac);
   }
 
   void reset_layer(int layer_idx) {

@@ -27,13 +27,16 @@ extern "C" {
  *                              `V = 4.25 bpw`, `KV = 3.375 bpw`.             *
  *                            - `NF1-IP` (`k_bits = 1`): `K = 1.50 bpw`,      *
  *                              `V = 4.25 bpw`, `KV = 2.875 bpw`.             *
- *   2. Offline Centering   : Subtract static per-head post-RoPE channel mean *
- *                            `mu_k[128]` (compensated in raw tail via single *
- *                            scalar `q_mu_log2 = (q . mu_k) * scale * log2e`,*
- *                            exact under Softmax shift invariance).          *
- *   3. Signed FWHT (`had`) : Model-agnostic orthogonal transform             *
- *                            `y = ((k - mu_k) * s) @ H` via O(D log D) FWHT  *
- *                            with fixed seed `314159 + D` sign vector `s`.   *
+ *   2. Runtime/Per-Ch.     : Subtract per-head post-RoPE channel mean `mu_k[128]` *
+ *      Pre-Whitening         and divide by clamped per-channel std                *
+ *                            `sigma_k[128] = max(std_k, 1e-3)` during K packing,  *
+ *                            and fold `q_w = q * sigma_k` into decode query prep  *
+ *                            (zero overhead in decode QK/Softmax/PV hot loops;    *
+ *                            raw sink/tail compensated via `q_mu_log2 =           *
+ *                            (q . mu_k) * scale * log2e`, exact under Softmax).   *
+ *   3. Signed FWHT (`had`) : Model-agnostic orthogonal transform                  *
+ *                            `y = (((k - mu_k) / sigma_k) * s) @ H` via O(D log D)*
+ *                            FWHT with fixed seed `314159 + D` sign vector `s`.   *
  *   4. Inner-Product K     : 4 x 32-dim groups with FP16 IP scale            *
  *                            `scale_b = ||y_b||^2 / <y_b, c_b>` (0 if zero): *
  *                            - `NF2-IP`: RMS-thresholded 4-level Lloyd-Max   *
@@ -67,14 +70,22 @@ enum {
 #define LUT_KV_NF2_C2               1.51041761f
 #define LUT_KV_NF2_TAU_POS          0.98159882f  /* 0.5f * (C1 + C2) */
 #define LUT_KV_NF2_RMS_EPS          1.0e-12f
+#define LUT_KV_SIGMA_MIN            1.0e-3f      /* Minimum per-channel K std clamp for pre-whitening */
 
 #define LUT_KV_BLASST_DISABLED      0.0f  /* Exact mode (lambda = 0, tau = -inf) */
 #define LUT_KV_BLASST_DEFAULT_SCALE 1.0f  /* lambda = a / min(L_kv, 4096) (log2 floor = -12 @ a=1) */
 #define LUT_KV_BLASST_MAX_EFF_LEN   4096  /* Precision-floor effective length cap for quantized LUTAttn */
 
-/* Offline per-KV-head calibration state for `lutattn` (`NF2-RMS`) Post-RoPE K. */
+/* Per-KV-head calibration state for `lutattn` Post-RoPE K centering + pre-whitening:
+ *   k_w = (k - mu_k) / max(sigma_k, LUT_KV_SIGMA_MIN)
+ *   q_w = q * max(sigma_k, LUT_KV_SIGMA_MIN)
+ * When `has_sigma == 0`, `sigma_k[i] == inv_sigma_k[i] == 1.0f` (pure `mu_k` centering).
+ */
 typedef struct {
-    float mu_k[LUT_KV_D_HEAD]; /* Per-channel post-RoPE K mean */
+    float mu_k[LUT_KV_D_HEAD];        /* Per-channel post-RoPE K mean                           */
+    float sigma_k[LUT_KV_D_HEAD];     /* Clamped per-channel post-RoPE K std (>= 1e-3, def 1.0) */
+    float inv_sigma_k[LUT_KV_D_HEAD]; /* Precomputed 1.0f / sigma_k[i] for K packing            */
+    int   has_sigma;                  /* 0 = unit sigma (1.0f), 1 = active per-channel sigma_k  */
 } lut_kv_calib_t;
 
 /* 64-token NF2-IP (2-bit) quantized Key page: 2048B codes + 512B FP16 IP scales = 2560B (2.50 bpw).
@@ -119,9 +130,12 @@ typedef struct {
     float              *k_tail;      /* 64B-aligned raw FP16-rounded tail K [max_tail*128]       */
     float              *k_pending_raw; /* Reserved staging pointer for incremental page sealing  */
     float              *v_pending_raw; /* Reserved staging pointer for incremental page sealing  */
-    float               mu_k[LUT_KV_D_HEAD]; /* Offline channel mean (original channel order)    */
+    float               mu_k[LUT_KV_D_HEAD];        /* Channel mean (original channel order)     */
+    float               sigma_k[LUT_KV_D_HEAD];     /* Clamped channel std (>= 1e-3, def 1.0)    */
+    float               inv_sigma_k[LUT_KV_D_HEAD]; /* Precomputed 1.0f / sigma_k (def 1.0)      */
     int                 k_bits;      /* 1 = NF1-IP (1.50 bpw K), 2 = NF2-IP (2.50 bpw K, def)   */
-    int                 has_calib;   /* 0 = zero mean, 1 = calibrated                            */
+    int                 has_calib;   /* 0 = identity, 1 = calibrated                             */
+    int                 has_sigma;   /* 0 = unit sigma (1.0f), 1 = active per-channel sigma_k    */
     int                 sink_tokens; /* Configured sink token count (`0..LUT_KV_MAX_SINK`, def 0)*/
     int                 k_sink_len;  /* Active FP16 sink tokens overriding page 0 `[0..k_sink_len)`*/
     int                 num_full_k_pages;
@@ -177,26 +191,36 @@ void lut_kv_hadamard_sign128(float sign_out[LUT_KV_D_HEAD]);
 void lut_kv_fwht128(float vec[LUT_KV_D_HEAD]);
 
 /* Transform `n_rows` post-RoPE K rows into rotated LUTAttn coordinates:
- *   y = ((k - mu_k) * s) @ H   (mu_k = 0 when `calib == NULL`).
+ *   y = (((k - mu_k) / sigma_k) * s) @ H   (`mu_k = 0, sigma_k = 1` when `calib == NULL`).
  */
 void lut_kv_transform_k_rows(const float * LUT_KV_RESTRICT k_src,
                              int n_rows,
                              const lut_kv_calib_t * LUT_KV_RESTRICT calib,
                              float * LUT_KV_RESTRICT dst);
 
-/* Initialize `calib_out` to zero mean. */
+/* Initialize `calib_out` to identity (`mu_k = 0`, `sigma_k = inv_sigma_k = 1`, `has_sigma = 0`). */
 void lut_kv_calib_init_identity(lut_kv_calib_t * LUT_KV_RESTRICT calib_out);
 
-/* Build `lut_kv_calib_t` from offline `mu_k[128]` (`mu_k == NULL` initializes zero mean).
- * Returns 0 on success, -1 on invalid or non-finite `mu_k`.
+/* Build `lut_kv_calib_t` from `mu_k[128]` with unit `sigma_k = 1.0f` (backward-compatible).
+ * `mu_k == NULL` initializes identity. Returns 0 on success, -1 on invalid or non-finite `mu_k`.
  */
 int lut_kv_calib_from_mu(const float * LUT_KV_RESTRICT mu_k,
                          lut_kv_calib_t * LUT_KV_RESTRICT calib_out);
 
-/* Calibrate offline per-head LUTAttn `mu_k` from post-RoPE K `[n_k_tokens, 128]`:
- *   - Computes `mu_k` over `k_calib[start_t .. n_k_tokens)` where
+/* Build `lut_kv_calib_t` from optional `mu_k[128]` (zero if NULL) and optional `sigma_k[128]`
+ * (unit 1.0f / `has_sigma = 0` if NULL; otherwise clamped to `>= LUT_KV_SIGMA_MIN` and
+ * `inv_sigma_k[i] = 1.0f / sigma_k[i]`, `has_sigma = 1`).
+ * Returns 0 on success, -1 on invalid/non-finite `mu_k` or negative/non-finite `sigma_k`.
+ */
+int lut_kv_calib_from_mu_sigma(const float * LUT_KV_RESTRICT mu_k,
+                               const float * LUT_KV_RESTRICT sigma_k,
+                               lut_kv_calib_t * LUT_KV_RESTRICT calib_out);
+
+/* Calibrate per-head LUTAttn `(mu_k, sigma_k)` from post-RoPE K `[n_k_tokens, 128]`:
+ *   - Computes per-channel mean `mu_k` and population std `sigma_k = max(std_k, LUT_KV_SIGMA_MIN)`
+ *     over `k_calib[start_t .. n_k_tokens)` where
  *     `start_t = (n_k_tokens > calib_skip_tokens) ? calib_skip_tokens : 0`.
- * Returns 0 on success, -1 on invalid arguments.
+ * Returns 0 on success, -1 on invalid or non-finite arguments.
  */
 int lut_kv_calibrate_lutattn(const float * LUT_KV_RESTRICT k_calib,
                              int n_k_tokens,

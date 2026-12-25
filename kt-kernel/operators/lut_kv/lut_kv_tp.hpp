@@ -430,42 +430,58 @@ class LUT_KV_TP {
     return global_hk >= local_kv_head_start && global_hk < local_kv_head_start + local_kv_head_num;
   }
 
-  void set_calib(int layer_idx, int global_hk, const float* mu_k) {
+  void set_calib(int layer_idx, int global_hk, const float* mu_k, const float* sigma_k = nullptr) {
     if (!owns_kv_head(global_hk)) return;
     int lhk = global_hk - local_kv_head_start;
     size_t h_idx = head_index(layer_idx, lhk);
     has_k_frac[h_idx] = 0;
     k_frac_from_calib[h_idx] = 0;
-    if (mu_k == nullptr) {
+    if (mu_k == nullptr && sigma_k == nullptr) {
       lut_kv_calib_init_identity(&calibs[h_idx]);
       has_calib[h_idx] = 0;
       return;
     }
-    if (lut_kv_calib_from_mu(mu_k, &calibs[h_idx]) != 0) {
-      throw std::invalid_argument("LUT_KV_TP::set_calib: invalid or non-finite mu_k");
+    if (lut_kv_calib_from_mu_sigma(mu_k, sigma_k, &calibs[h_idx]) != 0) {
+      throw std::invalid_argument("LUT_KV_TP::set_calib: invalid or non-finite mu_k / sigma_k");
     }
     has_calib[h_idx] = 1;
   }
 
+  void clear_calib_layer(int layer_idx) {
+    for (int lhk = 0; lhk < local_kv_head_num; ++lhk) {
+      size_t h_idx = head_index(layer_idx, lhk);
+      lut_kv_calib_init_identity(&calibs[h_idx]);
+      has_calib[h_idx] = 0;
+      has_k_frac[h_idx] = 0;
+      k_frac_from_calib[h_idx] = 0;
+    }
+  }
+
   void calibrate_layer(int layer_idx, const void* k_calib, int n_tokens, LUTKVDtype dtype,
-                       int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP) {
+                       int calib_skip_tokens = LUT_KV_DEFAULT_CALIB_SKIP, bool calibrate_k_frac = true) {
     if (local_kv_head_num <= 0) return;
     InNumaPool* subpool = config.pool->get_subpool(tp_idx);
     int calib_failed = 0;
-    auto calib_fn = [this, layer_idx, k_calib, n_tokens, dtype, calib_skip_tokens, &calib_failed](int lhk) {
+    auto calib_fn = [this, layer_idx, k_calib, n_tokens, dtype, calib_skip_tokens, calibrate_k_frac,
+                     &calib_failed](int lhk) {
       int global_hk = local_kv_head_start + lhk;
       std::vector<float> k_tmp((size_t)n_tokens * LUT_KV_D_HEAD);
       kt_lut_kv::gather_head_rows_to_f32(k_calib, config.kv_head_num, global_hk, 0, n_tokens, dtype, k_tmp.data());
 
       size_t h_idx = head_index(layer_idx, lhk);
       int rc = lut_kv_calibrate_lutattn(k_tmp.data(), n_tokens, calib_skip_tokens, &calibs[h_idx]);
-      if (rc == 0 && use_int_nf2) {
-        int kf = 11;
-        rc = lut_kv_calibrate_nf2_k_frac(k_tmp.data(), n_tokens, calib_skip_tokens, &calibs[h_idx], 1.5f, &kf);
-        if (rc == 0) {
-          head_k_frac[h_idx] = (int16_t)kf;
-          has_k_frac[h_idx] = 1;
-          k_frac_from_calib[h_idx] = 1;
+      if (rc == 0) {
+        if (use_int_nf2 && calibrate_k_frac) {
+          int kf = 11;
+          rc = lut_kv_calibrate_nf2_k_frac(k_tmp.data(), n_tokens, calib_skip_tokens, &calibs[h_idx], 1.5f, &kf);
+          if (rc == 0) {
+            head_k_frac[h_idx] = (int16_t)kf;
+            has_k_frac[h_idx] = 1;
+            k_frac_from_calib[h_idx] = 1;
+          }
+        } else {
+          has_k_frac[h_idx] = 0;
+          k_frac_from_calib[h_idx] = 0;
         }
       }
       if (rc == 0) {

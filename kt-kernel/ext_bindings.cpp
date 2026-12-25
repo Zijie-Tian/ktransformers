@@ -1566,11 +1566,12 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def("active_kv_bytes", &TP_LUT_KV::active_kv_bytes, py::arg("kv_len"))
       .def("kv_bpw", &TP_LUT_KV::kv_bpw, py::arg("kv_len"))
       .def("set_calib", &TP_LUT_KV::set_calib_binding, py::arg("layer_idx"), py::arg("kv_head_idx"),
-           py::arg("mu_k_ptr"))
+           py::arg("mu_k_ptr"), py::arg("sigma_k_ptr") = static_cast<intptr_t>(0))
+      .def("clear_calib_layer", &TP_LUT_KV::clear_calib_layer, py::arg("layer_idx"))
       .def("calibrate_layer", &TP_LUT_KV::calibrate_layer_binding, py::arg("layer_idx"), py::arg("k_calib_ptr"),
            py::arg("n_tokens"), py::arg("dtype") = LUTKVDtype::FP32,
            py::arg("calib_skip_tokens") = static_cast<int>(LUT_KV_DEFAULT_CALIB_SKIP),
-           py::call_guard<py::gil_scoped_release>())
+           py::arg("calibrate_k_frac") = true, py::call_guard<py::gil_scoped_release>())
       .def("reset_layer", &TP_LUT_KV::reset_layer, py::arg("layer_idx"))
       .def("reset_all", &TP_LUT_KV::reset_all)
       .def("get_layer_kv_len", &TP_LUT_KV::get_layer_kv_len, py::arg("layer_idx"))

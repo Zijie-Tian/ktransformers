@@ -404,9 +404,20 @@ void lut_kv_fwht128(float v[LUT_KV_D_HEAD]) {
 
 static void transform_k_row128(const float * restrict src,
                                const float * restrict mu_k,
+                               const float * restrict inv_sigma_k,
                                const float sign[LUT_KV_D_HEAD],
                                float dst[LUT_KV_D_HEAD]) {
-    if (mu_k) {
+    if (inv_sigma_k) {
+        if (mu_k) {
+            for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+                dst[i] = (src[i] - mu_k[i]) * (inv_sigma_k[i] * sign[i]);
+            }
+        } else {
+            for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+                dst[i] = src[i] * (inv_sigma_k[i] * sign[i]);
+            }
+        }
+    } else if (mu_k) {
         for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
             dst[i] = (src[i] - mu_k[i]) * sign[i];
         }
@@ -425,10 +436,12 @@ void lut_kv_transform_k_rows(const float * restrict k_src,
     if (!k_src || !dst || n_rows <= 0) return;
     float sign[LUT_KV_D_HEAD];
     lut_kv_hadamard_sign128(sign);
-    const float *mu = calib ? calib->mu_k : NULL;
+    const float *mu        = calib ? calib->mu_k : NULL;
+    const float *inv_sigma = (calib && calib->has_sigma) ? calib->inv_sigma_k : NULL;
     for (int t = 0; t < n_rows; ++t) {
         transform_k_row128(k_src + (size_t)t * LUT_KV_D_HEAD,
                            mu,
+                           inv_sigma,
                            sign,
                            dst + (size_t)t * LUT_KV_D_HEAD);
     }
@@ -436,23 +449,55 @@ void lut_kv_transform_k_rows(const float * restrict k_src,
 
 void lut_kv_calib_init_identity(lut_kv_calib_t * restrict calib_out) {
     if (!calib_out) return;
-    memset(calib_out, 0, sizeof(*calib_out));
+    memset(calib_out->mu_k, 0, sizeof(calib_out->mu_k));
+    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+        calib_out->sigma_k[i]     = 1.0f;
+        calib_out->inv_sigma_k[i] = 1.0f;
+    }
+    calib_out->has_sigma = 0;
 }
 
-int lut_kv_calib_from_mu(const float * restrict mu_k,
-                         lut_kv_calib_t * restrict calib_out) {
+int lut_kv_calib_from_mu_sigma(const float * restrict mu_k,
+                               const float * restrict sigma_k,
+                               lut_kv_calib_t * restrict calib_out) {
     if (!calib_out) return -1;
     if (mu_k) {
         for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
             if (!isfinite(mu_k[i])) return -1;
         }
+    }
+    if (sigma_k) {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            if (!isfinite(sigma_k[i]) || sigma_k[i] < 0.0f) return -1;
+        }
+    }
+    if (mu_k) {
         if (calib_out->mu_k != mu_k) {
             memcpy(calib_out->mu_k, mu_k, sizeof(calib_out->mu_k));
         }
     } else {
-        memset(calib_out, 0, sizeof(*calib_out));
+        memset(calib_out->mu_k, 0, sizeof(calib_out->mu_k));
+    }
+    if (sigma_k) {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            float s = (sigma_k[i] > LUT_KV_SIGMA_MIN) ? sigma_k[i] : LUT_KV_SIGMA_MIN;
+            calib_out->sigma_k[i]     = s;
+            calib_out->inv_sigma_k[i] = 1.0f / s;
+        }
+        calib_out->has_sigma = 1;
+    } else {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            calib_out->sigma_k[i]     = 1.0f;
+            calib_out->inv_sigma_k[i] = 1.0f;
+        }
+        calib_out->has_sigma = 0;
     }
     return 0;
+}
+
+int lut_kv_calib_from_mu(const float * restrict mu_k,
+                         lut_kv_calib_t * restrict calib_out) {
+    return lut_kv_calib_from_mu_sigma(mu_k, NULL, calib_out);
 }
 
 #if LUT_KV_AVX512_BUILD
@@ -463,15 +508,18 @@ static void pack_v_page64_scalar(const float * restrict v_rows,
 #include "lut_kv_avx512_pack.inc"
 #elif LUT_KV_NEON_BUILD
 LUT_KV_TARGET_NEON
-static int calibrate_mu_k_neon(const float * restrict k_calib,
-                               int start_t,
-                               int n_k_tokens,
-                               float mu_k_out[LUT_KV_D_HEAD]) {
+static int calibrate_mu_sigma_k_neon(const float * restrict k_calib,
+                                     int start_t,
+                                     int n_k_tokens,
+                                     float mu_k_out[LUT_KV_D_HEAD],
+                                     float sigma_k_out[LUT_KV_D_HEAD]) {
     const int count = n_k_tokens - start_t;
     const uint32x4_t v_exp_mask = vdupq_n_u32(0x7F800000u);
     uint32x4_t bad_any = vdupq_n_u32(0u);
     double sum[LUT_KV_D_HEAD] __attribute__((aligned(64)));
+    double var_sum[LUT_KV_D_HEAD] __attribute__((aligned(64)));
     memset(sum, 0, sizeof(sum));
+    memset(var_sum, 0, sizeof(var_sum));
 
     for (int t = start_t; t < n_k_tokens; ++t) {
         const float *row = k_calib + (size_t)t * LUT_KV_D_HEAD;
@@ -493,6 +541,27 @@ static int calibrate_mu_k_neon(const float * restrict k_calib,
     for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
         mu_k_out[j] = (float)(sum[j] * inv_k);
     }
+
+    for (int t = start_t; t < n_k_tokens; ++t) {
+        const float *row = k_calib + (size_t)t * LUT_KV_D_HEAD;
+        for (int j = 0; j < LUT_KV_D_HEAD; j += 8) {
+            float32x4_t v0 = vld1q_f32(row + j);
+            float32x4_t v1 = vld1q_f32(row + j + 4);
+            float32x4_t m0 = vld1q_f32(mu_k_out + j);
+            float32x4_t m1 = vld1q_f32(mu_k_out + j + 4);
+            float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(v0)),  vcvt_f64_f32(vget_low_f32(m0)));
+            float64x2_t d1 = vsubq_f64(vcvt_high_f64_f32(v0),           vcvt_high_f64_f32(m0));
+            float64x2_t d2 = vsubq_f64(vcvt_f64_f32(vget_low_f32(v1)),  vcvt_f64_f32(vget_low_f32(m1)));
+            float64x2_t d3 = vsubq_f64(vcvt_high_f64_f32(v1),           vcvt_high_f64_f32(m1));
+            vst1q_f64(var_sum + j + 0, vfmaq_f64(vld1q_f64(var_sum + j + 0), d0, d0));
+            vst1q_f64(var_sum + j + 2, vfmaq_f64(vld1q_f64(var_sum + j + 2), d1, d1));
+            vst1q_f64(var_sum + j + 4, vfmaq_f64(vld1q_f64(var_sum + j + 4), d2, d2));
+            vst1q_f64(var_sum + j + 6, vfmaq_f64(vld1q_f64(var_sum + j + 6), d3, d3));
+        }
+    }
+    for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
+        sigma_k_out[j] = (float)sqrt(var_sum[j] * inv_k);
+    }
     return 0;
 }
 #endif
@@ -507,25 +576,30 @@ int lut_kv_calibrate_lutattn(const float * restrict k_calib,
     int count   = n_k_tokens - start_t;
 
     float mu_k[LUT_KV_D_HEAD];
+    float sigma_k[LUT_KV_D_HEAD];
 
 #if LUT_KV_AVX512_BUILD
-    if (lut_kv_has_avx512()) {
-        if (calibrate_mu_k_avx512(k_calib, start_t, n_k_tokens, mu_k) != 0) {
+    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_avx512()) {
+        if (calibrate_mu_sigma_k_avx512(k_calib, start_t, n_k_tokens, mu_k, sigma_k) != 0) {
             return -1;
         }
-        return lut_kv_calib_from_mu(mu_k, calib_out);
+        return lut_kv_calib_from_mu_sigma(mu_k, sigma_k, calib_out);
     }
 #elif LUT_KV_NEON_BUILD
-    if (lut_kv_has_neon_dotprod()) {
-        if (calibrate_mu_k_neon(k_calib, start_t, n_k_tokens, mu_k) != 0) {
+    if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR && lut_kv_has_neon_dotprod()) {
+        if (calibrate_mu_sigma_k_neon(k_calib, start_t, n_k_tokens, mu_k, sigma_k) != 0) {
             return -1;
         }
-        return lut_kv_calib_from_mu(mu_k, calib_out);
+        return lut_kv_calib_from_mu_sigma(mu_k, sigma_k, calib_out);
     }
 #endif
 
     double sum[LUT_KV_D_HEAD];
-    for (int j = 0; j < LUT_KV_D_HEAD; ++j) sum[j] = 0.0;
+    double var_sum[LUT_KV_D_HEAD];
+    for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
+        sum[j] = 0.0;
+        var_sum[j] = 0.0;
+    }
 
     for (int t = start_t; t < n_k_tokens; ++t) {
         const float *row = k_calib + (size_t)t * LUT_KV_D_HEAD;
@@ -536,10 +610,23 @@ int lut_kv_calibrate_lutattn(const float * restrict k_calib,
         }
     }
 
+    const double inv_k = 1.0 / (double)count;
     for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
-        mu_k[j] = (float)(sum[j] / (double)count);
+        mu_k[j] = (float)(sum[j] * inv_k);
     }
-    return lut_kv_calib_from_mu(mu_k, calib_out);
+
+    for (int t = start_t; t < n_k_tokens; ++t) {
+        const float *row = k_calib + (size_t)t * LUT_KV_D_HEAD;
+        for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
+            double d = (double)row[j] - (double)mu_k[j];
+            var_sum[j] += d * d;
+        }
+    }
+
+    for (int j = 0; j < LUT_KV_D_HEAD; ++j) {
+        sigma_k[j] = (float)sqrt(var_sum[j] * inv_k);
+    }
+    return lut_kv_calib_from_mu_sigma(mu_k, sigma_k, calib_out);
 }
 
 int lut_kv_cache_set_calib(lut_kv_cache_t * restrict cache,
@@ -547,14 +634,38 @@ int lut_kv_cache_set_calib(lut_kv_cache_t * restrict cache,
     if (!cache) return -1;
     if (!calib) {
         memset(cache->mu_k, 0, sizeof(cache->mu_k));
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            cache->sigma_k[i]     = 1.0f;
+            cache->inv_sigma_k[i] = 1.0f;
+        }
         cache->has_calib = 0;
+        cache->has_sigma = 0;
         return 0;
     }
 
     for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
         if (!isfinite(calib->mu_k[i])) return -1;
     }
+    if (calib->has_sigma) {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            if (!isfinite(calib->sigma_k[i]) || calib->sigma_k[i] < 0.0f) return -1;
+        }
+    }
     memcpy(cache->mu_k, calib->mu_k, sizeof(cache->mu_k));
+    if (calib->has_sigma) {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            float s = (calib->sigma_k[i] > LUT_KV_SIGMA_MIN) ? calib->sigma_k[i] : LUT_KV_SIGMA_MIN;
+            cache->sigma_k[i]     = s;
+            cache->inv_sigma_k[i] = 1.0f / s;
+        }
+        cache->has_sigma = 1;
+    } else {
+        for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+            cache->sigma_k[i]     = 1.0f;
+            cache->inv_sigma_k[i] = 1.0f;
+        }
+        cache->has_sigma = 0;
+    }
     cache->has_calib = 1;
     return 0;
 }
@@ -598,8 +709,13 @@ int lut_kv_cache_init_kbits(lut_kv_cache_t * restrict cache,
         return -1;
     }
     memset(cache->mu_k, 0, sizeof(cache->mu_k));
+    for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
+        cache->sigma_k[i]     = 1.0f;
+        cache->inv_sigma_k[i] = 1.0f;
+    }
     cache->k_bits      = k_bits;
     cache->has_calib   = 0;
+    cache->has_sigma   = 0;
     cache->sink_tokens = sink_tokens;
     cache->max_tokens  = max_tokens;
     cache->residual_k  = residual_k;
@@ -755,6 +871,7 @@ static void pack_k_page64_slots_scalar(const float * restrict k_rows,
                                        int count,
                                        int zero_dst,
                                        const float * restrict mu_k,
+                                       const float * restrict inv_sigma_k,
                                        lut_k_page64_t * restrict dst) {
     if (zero_dst) memset(dst, 0, sizeof(*dst));
     if (count <= 0) return;
@@ -765,7 +882,7 @@ static void pack_k_page64_slots_scalar(const float * restrict k_rows,
         const int t = start_tok + idx;
         const float *row = k_rows + (size_t)idx * LUT_KV_D_HEAD;
         float y[LUT_KV_D_HEAD];
-        transform_k_row128(row, mu_k, sign, y);
+        transform_k_row128(row, mu_k, inv_sigma_k, sign, y);
         pack_nf2_k_token_scalar(y, t, dst);
     }
 }
@@ -775,6 +892,7 @@ static void pack_k_nf1_page64_slots_scalar(const float * restrict k_rows,
                                            int count,
                                            int zero_dst,
                                            const float * restrict mu_k,
+                                           const float * restrict inv_sigma_k,
                                            lut_k_nf1_page64_t * restrict dst) {
     if (zero_dst) memset(dst, 0, sizeof(*dst));
     if (count <= 0) return;
@@ -785,7 +903,7 @@ static void pack_k_nf1_page64_slots_scalar(const float * restrict k_rows,
         const int t = start_tok + idx;
         const float *row = k_rows + (size_t)idx * LUT_KV_D_HEAD;
         float y[LUT_KV_D_HEAD];
-        transform_k_row128(row, mu_k, sign, y);
+        transform_k_row128(row, mu_k, inv_sigma_k, sign, y);
         pack_nf1_k_token_scalar(y, t, dst);
     }
 }
@@ -800,33 +918,36 @@ static void pack_k_page64_slots(const float * restrict k_rows,
                                 int count,
                                 int zero_dst,
                                 const float * restrict mu_k,
+                                const float * restrict inv_sigma_k,
                                 lut_k_page64_t * restrict dst) {
     if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR) {
 #if LUT_KV_AVX512_BUILD
         if (lut_kv_has_avx512()) {
-            pack_k_page64_slots_lutattn_avx512(k_rows, start_tok, count, zero_dst, mu_k, dst);
+            pack_k_page64_slots_lutattn_avx512(k_rows, start_tok, count, zero_dst, mu_k, inv_sigma_k, dst);
             return;
         }
 #elif LUT_KV_NEON_BUILD
         if (lut_kv_has_neon_dotprod()) {
-            pack_k_page64_slots_lutattn_neon(k_rows, start_tok, count, zero_dst, mu_k, dst);
+            pack_k_page64_slots_lutattn_neon(k_rows, start_tok, count, zero_dst, mu_k, inv_sigma_k, dst);
             return;
         }
 #endif
     }
-    pack_k_page64_slots_scalar(k_rows, start_tok, count, zero_dst, mu_k, dst);
+    pack_k_page64_slots_scalar(k_rows, start_tok, count, zero_dst, mu_k, inv_sigma_k, dst);
 }
 
 static void pack_k_page64(const float * restrict k_rows,
                           int count,
                           int skip_prefix,
                           const float * restrict mu_k,
+                          const float * restrict inv_sigma_k,
                           lut_k_page64_t * restrict dst) {
     pack_k_page64_slots(k_rows + (size_t)skip_prefix * LUT_KV_D_HEAD,
                         skip_prefix,
                         count - skip_prefix,
                         1,
                         mu_k,
+                        inv_sigma_k,
                         dst);
 }
 
@@ -835,33 +956,36 @@ static void pack_k_nf1_page64_slots(const float * restrict k_rows,
                                     int count,
                                     int zero_dst,
                                     const float * restrict mu_k,
+                                    const float * restrict inv_sigma_k,
                                     lut_k_nf1_page64_t * restrict dst) {
     if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR) {
 #if LUT_KV_AVX512_BUILD
         if (lut_kv_has_avx512()) {
-            pack_k_nf1_page64_slots_lutattn_avx512(k_rows, start_tok, count, zero_dst, mu_k, dst);
+            pack_k_nf1_page64_slots_lutattn_avx512(k_rows, start_tok, count, zero_dst, mu_k, inv_sigma_k, dst);
             return;
         }
 #elif LUT_KV_NEON_BUILD
         if (lut_kv_has_neon_dotprod()) {
-            pack_k_nf1_page64_slots_lutattn_neon(k_rows, start_tok, count, zero_dst, mu_k, dst);
+            pack_k_nf1_page64_slots_lutattn_neon(k_rows, start_tok, count, zero_dst, mu_k, inv_sigma_k, dst);
             return;
         }
 #endif
     }
-    pack_k_nf1_page64_slots_scalar(k_rows, start_tok, count, zero_dst, mu_k, dst);
+    pack_k_nf1_page64_slots_scalar(k_rows, start_tok, count, zero_dst, mu_k, inv_sigma_k, dst);
 }
 
 static void pack_k_nf1_page64(const float * restrict k_rows,
                               int count,
                               int skip_prefix,
                               const float * restrict mu_k,
+                              const float * restrict inv_sigma_k,
                               lut_k_nf1_page64_t * restrict dst) {
     pack_k_nf1_page64_slots(k_rows + (size_t)skip_prefix * LUT_KV_D_HEAD,
                             skip_prefix,
                             count - skip_prefix,
                             1,
                             mu_k,
+                            inv_sigma_k,
                             dst);
 }
 
@@ -1003,14 +1127,15 @@ int lut_kv_cache_build(lut_kv_cache_t * restrict cache,
         }
     }
 
-    const float *mu_ptr = cache->has_calib ? cache->mu_k : NULL;
+    const float *mu_ptr        = cache->has_calib ? cache->mu_k : NULL;
+    const float *inv_sigma_ptr = (cache->has_calib && cache->has_sigma) ? cache->inv_sigma_k : NULL;
     if (cache->k_bits == LUT_KV_K_BITS_NF1) {
         for (int p = 0; p < k_quant_pages; ++p) {
             int base = p * LUT_KV_PAGE_TOKENS;
             int cnt  = (qk_tokens - base < LUT_KV_PAGE_TOKENS) ? (qk_tokens - base) : LUT_KV_PAGE_TOKENS;
             int skip_prefix = (p == 0) ? k_sink_len : 0;
             const float *k_src = k_in + (size_t)base * LUT_KV_D_HEAD;
-            pack_k_nf1_page64(k_src, cnt, skip_prefix, mu_ptr, &cache->k_nf1_pages[p]);
+            pack_k_nf1_page64(k_src, cnt, skip_prefix, mu_ptr, inv_sigma_ptr, &cache->k_nf1_pages[p]);
         }
     } else {
         for (int p = 0; p < k_quant_pages; ++p) {
@@ -1018,7 +1143,7 @@ int lut_kv_cache_build(lut_kv_cache_t * restrict cache,
             int cnt  = (qk_tokens - base < LUT_KV_PAGE_TOKENS) ? (qk_tokens - base) : LUT_KV_PAGE_TOKENS;
             int skip_prefix = (p == 0) ? k_sink_len : 0;
             const float *k_src = k_in + (size_t)base * LUT_KV_D_HEAD;
-            pack_k_page64(k_src, cnt, skip_prefix, mu_ptr, &cache->k_pages[p]);
+            pack_k_page64(k_src, cnt, skip_prefix, mu_ptr, inv_sigma_ptr, &cache->k_pages[p]);
         }
     }
 
@@ -1099,6 +1224,7 @@ int lut_kv_cache_repack_qk_i32(lut_kv_cache_t *cache) {
 typedef lut_kv_prepared_q_t prepared_q_t;
 
 static void prepare_query_lut_raw_scalar(const float * restrict mu_k,
+                                         const float * restrict sigma_k,
                                          int has_calib,
                                          const float * restrict q_row,
                                          float scale,
@@ -1111,7 +1237,7 @@ static void prepare_query_lut_raw_scalar(const float * restrict mu_k,
 
     double q_mu_dot = 0.0;
     for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-        q_rot[i] = q_row[i] * sign[i];
+        q_rot[i] = sigma_k ? (q_row[i] * (sigma_k[i] * sign[i])) : (q_row[i] * sign[i]);
         pq->q_raw_scaled[i]       = q_row[i] * score_log2_scale;
         pq->q_raw_scaled_idx28[i] = q_row[i] * score_idx28_scale;
         if (has_calib && mu_k) {
@@ -1160,6 +1286,7 @@ static void prepare_query_lut_raw_scalar(const float * restrict mu_k,
 }
 
 static void prepare_query_lut_nf1_raw_scalar(const float * restrict mu_k,
+                                             const float * restrict sigma_k,
                                              int has_calib,
                                              const float * restrict q_row,
                                              float scale,
@@ -1172,7 +1299,7 @@ static void prepare_query_lut_nf1_raw_scalar(const float * restrict mu_k,
 
     double q_mu_dot = 0.0;
     for (int i = 0; i < LUT_KV_D_HEAD; ++i) {
-        q_rot[i] = q_row[i] * sign[i];
+        q_rot[i] = sigma_k ? (q_row[i] * (sigma_k[i] * sign[i])) : (q_row[i] * sign[i]);
         pq->q_raw_scaled[i]       = q_row[i] * score_log2_scale;
         pq->q_raw_scaled_idx28[i] = q_row[i] * score_idx28_scale;
         if (has_calib && mu_k) {
@@ -1229,6 +1356,7 @@ static void prepare_query_lut_nf1_raw_scalar(const float * restrict mu_k,
 #if LUT_KV_NEON_BUILD
 LUT_KV_TARGET_NEON
 static void prepare_query_lut_nf1_raw_neon(const float * restrict mu_k,
+                                           const float * restrict sigma_k,
                                            int has_calib,
                                            const float * restrict q_row,
                                            float scale,
@@ -1241,7 +1369,9 @@ static void prepare_query_lut_nf1_raw_neon(const float * restrict mu_k,
 
     for (int i = 0; i < LUT_KV_D_HEAD; i += 4) {
         float32x4_t vq = vld1q_f32(q_row + i);
-        vst1q_f32(q_rot + i, vmulq_f32(vq, vld1q_f32(sign + i)));
+        float32x4_t vs = vld1q_f32(sign + i);
+        if (sigma_k) vs = vmulq_f32(vs, vld1q_f32(sigma_k + i));
+        vst1q_f32(q_rot + i, vmulq_f32(vq, vs));
         vst1q_f32(pq->q_raw_scaled + i,       vmulq_n_f32(vq, score_log2_scale));
         vst1q_f32(pq->q_raw_scaled_idx28 + i, vmulq_n_f32(vq, score_idx28_scale));
     }
@@ -1314,6 +1444,7 @@ static void prepare_query_lut_nf1_raw_neon(const float * restrict mu_k,
 #if LUT_KV_NEON_BUILD
 LUT_KV_TARGET_NEON
 static void prepare_query_lut_raw_neon(const float * restrict mu_k,
+                                       const float * restrict sigma_k,
                                        int has_calib,
                                        const float * restrict q_row,
                                        float scale,
@@ -1326,7 +1457,9 @@ static void prepare_query_lut_raw_neon(const float * restrict mu_k,
 
     for (int i = 0; i < LUT_KV_D_HEAD; i += 4) {
         float32x4_t vq = vld1q_f32(q_row + i);
-        vst1q_f32(q_rot + i, vmulq_f32(vq, vld1q_f32(sign + i)));
+        float32x4_t vs = vld1q_f32(sign + i);
+        if (sigma_k) vs = vmulq_f32(vs, vld1q_f32(sigma_k + i));
+        vst1q_f32(q_rot + i, vmulq_f32(vq, vs));
         vst1q_f32(pq->q_raw_scaled + i,       vmulq_n_f32(vq, score_log2_scale));
         vst1q_f32(pq->q_raw_scaled_idx28 + i, vmulq_n_f32(vq, score_idx28_scale));
     }
@@ -1386,6 +1519,7 @@ static void prepare_query_lut_raw_neon(const float * restrict mu_k,
 #endif
 
 static void prepare_query_lut_raw(const float * restrict mu_k,
+                                  const float * restrict sigma_k,
                                   int has_calib,
                                   const float * restrict q_row,
                                   float scale,
@@ -1396,20 +1530,21 @@ static void prepare_query_lut_raw(const float * restrict mu_k,
     if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR) {
 #if LUT_KV_AVX512_BUILD
         if (lut_kv_has_avx512()) {
-            prepare_query_lut_raw_avx512(mu_k, has_calib, q_row, scale, pq);
+            prepare_query_lut_raw_avx512(mu_k, sigma_k, has_calib, q_row, scale, pq);
             return;
         }
 #elif LUT_KV_NEON_BUILD
         if (lut_kv_has_neon_dotprod()) {
-            prepare_query_lut_raw_neon(mu_k, has_calib, q_row, scale, pq);
+            prepare_query_lut_raw_neon(mu_k, sigma_k, has_calib, q_row, scale, pq);
             return;
         }
 #endif
     }
-    prepare_query_lut_raw_scalar(mu_k, has_calib, q_row, scale, pq);
+    prepare_query_lut_raw_scalar(mu_k, sigma_k, has_calib, q_row, scale, pq);
 }
 
 static void prepare_query_lut_nf1_raw(const float * restrict mu_k,
+                                      const float * restrict sigma_k,
                                       int has_calib,
                                       const float * restrict q_row,
                                       float scale,
@@ -1420,17 +1555,17 @@ static void prepare_query_lut_nf1_raw(const float * restrict mu_k,
     if (get_configured_backend_mode() != LUT_KV_BACKEND_SCALAR) {
 #if LUT_KV_AVX512_BUILD
         if (lut_kv_has_avx512()) {
-            prepare_query_lut_nf1_raw_avx512(mu_k, has_calib, q_row, scale, pq);
+            prepare_query_lut_nf1_raw_avx512(mu_k, sigma_k, has_calib, q_row, scale, pq);
             return;
         }
 #elif LUT_KV_NEON_BUILD
         if (lut_kv_has_neon_dotprod()) {
-            prepare_query_lut_nf1_raw_neon(mu_k, has_calib, q_row, scale, pq);
+            prepare_query_lut_nf1_raw_neon(mu_k, sigma_k, has_calib, q_row, scale, pq);
             return;
         }
 #endif
     }
-    prepare_query_lut_nf1_raw_scalar(mu_k, has_calib, q_row, scale, pq);
+    prepare_query_lut_nf1_raw_scalar(mu_k, sigma_k, has_calib, q_row, scale, pq);
 }
 
 /* H = round(h * 2^k_frac), W = round(lut_scale_idx28 * 2^(15+F-k_frac)).
@@ -1463,11 +1598,12 @@ static int prepare_query_lut(const lut_kv_cache_t * restrict cache,
                              const float * restrict q_row,
                              float scale,
                              prepared_q_t * restrict pq) {
-    const float *mu_ptr = cache->has_calib ? cache->mu_k : NULL;
+    const float *mu_ptr    = cache->has_calib ? cache->mu_k : NULL;
+    const float *sigma_ptr = (cache->has_calib && cache->has_sigma) ? cache->sigma_k : NULL;
     if (cache->k_bits == LUT_KV_K_BITS_NF1) {
-        prepare_query_lut_nf1_raw(mu_ptr, cache->has_calib, q_row, scale, pq);
+        prepare_query_lut_nf1_raw(mu_ptr, sigma_ptr, cache->has_calib, q_row, scale, pq);
     } else {
-        prepare_query_lut_raw(mu_ptr, cache->has_calib, q_row, scale, pq);
+        prepare_query_lut_raw(mu_ptr, sigma_ptr, cache->has_calib, q_row, scale, pq);
         if (cache->qk_i32) {
             int rc = prepare_i32_scales(cache->k_frac, pq);
             if (rc == 0) pq->v_sme2_layout = (uint8_t)(cache->v_sme2_layout != 0);
@@ -2039,8 +2175,9 @@ int lut_kv_pack_k_page64(const float * restrict k_rows,
         return -1;
     }
     init_static_tables();
-    const float *mu_ptr = calib ? calib->mu_k : NULL;
-    pack_k_page64(k_rows, count, skip_prefix, mu_ptr, dst);
+    const float *mu_ptr        = calib ? calib->mu_k : NULL;
+    const float *inv_sigma_ptr = (calib && calib->has_sigma) ? calib->inv_sigma_k : NULL;
+    pack_k_page64(k_rows, count, skip_prefix, mu_ptr, inv_sigma_ptr, dst);
     return 0;
 }
 
@@ -2054,8 +2191,9 @@ int lut_kv_pack_k_page64_range(const float * restrict k_rows,
         return -1;
     }
     init_static_tables();
-    const float *mu_ptr = calib ? calib->mu_k : NULL;
-    pack_k_page64_slots(k_rows, start_tok, count, start_tok == 0, mu_ptr, dst);
+    const float *mu_ptr        = calib ? calib->mu_k : NULL;
+    const float *inv_sigma_ptr = (calib && calib->has_sigma) ? calib->inv_sigma_k : NULL;
+    pack_k_page64_slots(k_rows, start_tok, count, start_tok == 0, mu_ptr, inv_sigma_ptr, dst);
     return 0;
 }
 
@@ -2069,8 +2207,9 @@ int lut_kv_pack_k_nf1_page64(const float * restrict k_rows,
         return -1;
     }
     init_static_tables();
-    const float *mu_ptr = calib ? calib->mu_k : NULL;
-    pack_k_nf1_page64(k_rows, count, skip_prefix, mu_ptr, dst);
+    const float *mu_ptr        = calib ? calib->mu_k : NULL;
+    const float *inv_sigma_ptr = (calib && calib->has_sigma) ? calib->inv_sigma_k : NULL;
+    pack_k_nf1_page64(k_rows, count, skip_prefix, mu_ptr, inv_sigma_ptr, dst);
     return 0;
 }
 
@@ -2084,8 +2223,9 @@ int lut_kv_pack_k_nf1_page64_range(const float * restrict k_rows,
         return -1;
     }
     init_static_tables();
-    const float *mu_ptr = calib ? calib->mu_k : NULL;
-    pack_k_nf1_page64_slots(k_rows, start_tok, count, start_tok == 0, mu_ptr, dst);
+    const float *mu_ptr        = calib ? calib->mu_k : NULL;
+    const float *inv_sigma_ptr = (calib && calib->has_sigma) ? calib->inv_sigma_k : NULL;
+    pack_k_nf1_page64_slots(k_rows, start_tok, count, start_tok == 0, mu_ptr, inv_sigma_ptr, dst);
     return 0;
 }
 
@@ -2412,7 +2552,9 @@ void lut_kv_prepare_q(const lut_kv_calib_t * restrict calib,
                       float scale,
                       lut_kv_prepared_q_t * restrict pq_out) {
     if (!q_row || !pq_out) return;
-    prepare_query_lut_raw(calib ? calib->mu_k : NULL, calib != NULL, q_row, scale, pq_out);
+    const float *mu_ptr    = calib ? calib->mu_k : NULL;
+    const float *sigma_ptr = (calib && calib->has_sigma) ? calib->sigma_k : NULL;
+    prepare_query_lut_raw(mu_ptr, sigma_ptr, calib != NULL, q_row, scale, pq_out);
 }
 
 void lut_kv_prepare_q_nf1(const lut_kv_calib_t * restrict calib,
@@ -2420,7 +2562,9 @@ void lut_kv_prepare_q_nf1(const lut_kv_calib_t * restrict calib,
                           float scale,
                           lut_kv_prepared_q_t * restrict pq_out) {
     if (!q_row || !pq_out) return;
-    prepare_query_lut_nf1_raw(calib ? calib->mu_k : NULL, calib != NULL, q_row, scale, pq_out);
+    const float *mu_ptr    = calib ? calib->mu_k : NULL;
+    const float *sigma_ptr = (calib && calib->has_sigma) ? calib->sigma_k : NULL;
+    prepare_query_lut_nf1_raw(mu_ptr, sigma_ptr, calib != NULL, q_row, scale, pq_out);
 }
 
 void lut_kv_prepare_q_kbits(const lut_kv_calib_t * restrict calib,
@@ -2478,12 +2622,13 @@ int lut_kv_calibrate_nf2_k_frac(const float * restrict k_calib,
     if (!k_calib || !k_frac_out || n_k_tokens <= 0 || calib_skip_tokens < 0) return -1;
     init_static_tables();
     int start_t = (n_k_tokens > calib_skip_tokens) ? calib_skip_tokens : 0;
-    const float *mu_ptr = calib ? calib->mu_k : NULL;
+    const float *mu_ptr        = calib ? calib->mu_k : NULL;
+    const float *inv_sigma_ptr = (calib && calib->has_sigma) ? calib->inv_sigma_k : NULL;
     lut_k_page64_t tmp_page __attribute__((aligned(64)));
     uint16_t peak = 0u;
     for (int base = start_t; base < n_k_tokens; base += LUT_KV_PAGE_TOKENS) {
         int cnt = (n_k_tokens - base < LUT_KV_PAGE_TOKENS) ? (n_k_tokens - base) : LUT_KV_PAGE_TOKENS;
-        pack_k_page64_slots(k_calib + (size_t)base * LUT_KV_D_HEAD, 0, cnt, 0, mu_ptr, &tmp_page);
+        pack_k_page64_slots(k_calib + (size_t)base * LUT_KV_D_HEAD, 0, cnt, 0, mu_ptr, inv_sigma_ptr, &tmp_page);
         uint16_t p_max = lut_kv_max_k_page64_fp16_scales_range(&tmp_page, 0, cnt);
         if (p_max > peak) peak = p_max;
     }
@@ -2588,7 +2733,9 @@ int lut_kv_prepare_q_nf2_i32(const lut_kv_calib_t * restrict calib,
                              int k_frac,
                              lut_kv_prepared_q_t * restrict pq_out) {
     if (!q_row || !pq_out || k_frac < -1 || k_frac > 14) return -1;
-    prepare_query_lut_raw(calib ? calib->mu_k : NULL, calib != NULL, q_row, scale, pq_out);
+    const float *mu_ptr    = calib ? calib->mu_k : NULL;
+    const float *sigma_ptr = (calib && calib->has_sigma) ? calib->sigma_k : NULL;
+    prepare_query_lut_raw(mu_ptr, sigma_ptr, calib != NULL, q_row, scale, pq_out);
     return prepare_i32_scales(k_frac, pq_out);
 }
 
